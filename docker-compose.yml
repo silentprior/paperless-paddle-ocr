@@ -20,6 +20,8 @@ services:
       PAPERLESS_PROCESSED_TAG: "paddle_processed"
       PAPERLESS_REPROCESS: "false"
       PAPERLESS_DRY_RUN: "false"
+      PAPERLESS_RECOVER_STALE_CLAIMS: "true"   # re-queue docs an interrupted worker left claimed
+      PAPERLESS_MAX_RECOVERIES: "3"            # then apply the error tag instead
 
       # --- Run behaviour --------------------------------------------------
       PAPERLESS_RUN_MODE: "daemon"

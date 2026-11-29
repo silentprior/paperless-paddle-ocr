@@ -8,6 +8,15 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Stale processing-claim recovery. At the start of every poll, documents
+  still carrying both the input tag and `PAPERLESS_PROCESSING_TAG` (left by
+  a worker killed mid-document) have the processing tag removed and are
+  retried in the same run. After `PAPERLESS_MAX_RECOVERIES` interruptions
+  (default 3) the error tag is applied and the document leaves the queue,
+  so a document that kills the worker can't crash-loop it. Counts are kept
+  in `OCR_CACHE_DIR/recoveries.json`. Toggle with
+  `PAPERLESS_RECOVER_STALE_CLAIMS` (default `true`); assumes one worker per
+  paperless instance.
 - `OCR_DOC_ORIENTATION` and `OCR_DOC_UNWARPING` (both default `true`,
   matching PaddleOCR's previous implicit behaviour) toggle PaddleOCR's
   page-rotation classifier and UVDoc page unwarping. Disabling either skips

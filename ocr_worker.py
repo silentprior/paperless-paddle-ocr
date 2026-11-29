@@ -39,6 +39,14 @@ PAPERLESS_REPROCESS       Re-OCR documents that already have the tracking
                            tag ("true"/"false", default: false)
 PAPERLESS_DRY_RUN         Log what would happen but don't write anything
                            ("true"/"false", default: false)
+PAPERLESS_RECOVER_STALE_CLAIMS
+                          At the start of every poll, release processing
+                           tags left behind by an interrupted worker so the
+                           document is retried ("true"/"false", default:
+                           true). Assumes ONE worker per paperless instance.
+PAPERLESS_MAX_RECOVERIES  Times a document's stale claim is released before
+                           giving up: the error tag is applied and the
+                           document leaves the queue (default: 3)
 
 Run behaviour
 --------------
@@ -145,6 +153,8 @@ class Config:
     PAPERLESS_PROCESSED_TAG = _processed_tag_name()
     PAPERLESS_REPROCESS = _env_bool("PAPERLESS_REPROCESS", False)
     PAPERLESS_DRY_RUN = _env_bool("PAPERLESS_DRY_RUN", False)
+    PAPERLESS_RECOVER_STALE_CLAIMS = _env_bool("PAPERLESS_RECOVER_STALE_CLAIMS", True)
+    PAPERLESS_MAX_RECOVERIES = int(os.environ.get("PAPERLESS_MAX_RECOVERIES", "3"))
 
     # Run behaviour
     PAPERLESS_RUN_MODE = os.environ.get("PAPERLESS_RUN_MODE", "daemon").lower()
@@ -183,6 +193,10 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 # hours of OCR work — see docs/CONFIGURATION.md#troubleshooting.
 OCR_RESULTS_CACHE_DIR = Config.OCR_CACHE_DIR / "results"
 OCR_RESULTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# Per-document count of stale processing claims released after the worker
+# was interrupted mid-document; see recover_stale_claims().
+RECOVERY_LEDGER_PATH = Config.OCR_CACHE_DIR / "recoveries.json"
 
 import pymupdf  # noqa: E402
 from paddleocr import PaddleOCR  # noqa: E402  (import order: after cache env vars are set)
@@ -513,6 +527,27 @@ def wait_for_paperless() -> None:
     raise RuntimeError(f"Paperless API did not become ready within {Config.PAPERLESS_STARTUP_TIMEOUT}s")
 
 
+def _paginate_documents(params: dict) -> list[dict]:
+    """GET /api/documents/ with ``params`` and follow pagination to the end."""
+    params = dict(params)
+    docs: list[dict] = []
+    page = 1
+    while True:
+        params["page"] = page
+        resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/documents/", params=params)
+        resp.raise_for_status()
+        data = resp.json()
+        results = data.get("results")
+        if not isinstance(results, list):
+            logger.warning("Unexpected API response – 'results' is not a list")
+            break
+        docs.extend(results)
+        if not data.get("next"):
+            break
+        page += 1
+    return docs
+
+
 def fetch_candidate_documents() -> list[dict]:
     params: dict = {"page_size": 100, "fields": "id,title,tags"}
 
@@ -535,21 +570,7 @@ def fetch_candidate_documents() -> list[dict]:
     if excluded_tag_ids:
         params["tags__id__none"] = ",".join(map(str, excluded_tag_ids))
 
-    docs: list[dict] = []
-    page = 1
-    while True:
-        params["page"] = page
-        resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/documents/", params=params)
-        resp.raise_for_status()
-        data = resp.json()
-        results = data.get("results")
-        if not isinstance(results, list):
-            logger.warning("Unexpected API response – 'results' is not a list")
-            break
-        docs.extend(results)
-        if not data.get("next"):
-            break
-        page += 1
+    docs = _paginate_documents(params)
 
     # Paperless' tag filter can be permissive depending on version; double
     # check membership explicitly when an input tag was requested.
@@ -609,6 +630,135 @@ def remove_processing_tag(doc_id: int, current_tags: list[int], processing_tag_i
         logger.info("[DOC:%s] Removed processing tag after failed update", doc_id)
     except requests.RequestException as exc:
         logger.error("[DOC:%s] Failed to remove processing tag after failed update: %s", doc_id, exc)
+
+
+# ---------------------------------------------------------------------------
+# Stale processing-claim recovery
+# ---------------------------------------------------------------------------
+def _load_recovery_ledger() -> dict[str, int]:
+    """Return {doc_id: times its stale claim was released}; empty if unreadable."""
+    try:
+        data = json.loads(RECOVERY_LEDGER_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not read recovery ledger %s, starting fresh: %s", RECOVERY_LEDGER_PATH, exc)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
+
+
+def _save_recovery_ledger(ledger: dict[str, int]) -> None:
+    """Write the ledger atomically (temp file + rename) so a crash can't corrupt it."""
+    tmp_path = RECOVERY_LEDGER_PATH.with_suffix(".json.tmp")
+    try:
+        tmp_path.write_text(json.dumps(ledger, sort_keys=True), encoding="utf-8")
+        tmp_path.replace(RECOVERY_LEDGER_PATH)
+    except OSError as exc:
+        logger.warning("Could not write recovery ledger %s: %s", RECOVERY_LEDGER_PATH, exc)
+
+
+def _clear_recovery_count(doc_id: int) -> None:
+    """Forget a document's recovery count once it has finished (success or handled failure)."""
+    ledger = _load_recovery_ledger()
+    if ledger.pop(str(doc_id), None) is not None:
+        _save_recovery_ledger(ledger)
+
+
+def recover_stale_claims() -> None:
+    """Release processing claims orphaned by an interrupted worker.
+
+    A document keeps PAPERLESS_PROCESSING_TAG if the worker dies mid-document
+    (container restart, OOM kill, image update), and every later poll then
+    skips it. This runs at the start of each poll, when this single-threaded,
+    single-instance worker is by definition processing nothing, so any
+    document still carrying the processing tag (and the input tag, if one is
+    configured) is an orphaned claim. Not safe with multiple workers sharing
+    one paperless instance.
+
+    Each release is counted per document in RECOVERY_LEDGER_PATH. Below
+    PAPERLESS_MAX_RECOVERIES the claim is released so the document is
+    retried in this same run. At the limit, the worker gives up so a
+    document that kills the worker every time can't crash-loop it: the error
+    tag is applied and the processing and input tags are removed. Without an
+    input tag ("process all" mode) the processing tag is kept instead, since
+    removing it would put the document straight back in the queue.
+    """
+    if not Config.PAPERLESS_RECOVER_STALE_CLAIMS:
+        return
+    processing_tag_id = get_or_create_tag_id(Config.PAPERLESS_PROCESSING_TAG)
+    if not processing_tag_id:
+        return
+    input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
+    required = [processing_tag_id] + ([input_tag_id] if input_tag_id else [])
+
+    params = {"page_size": 100, "fields": "id,title,tags", "tags__id__all": ",".join(map(str, required))}
+    stale = [d for d in _paginate_documents(params) if set(required) <= set(get_tag_ids_from_doc(d))]
+    if not stale:
+        return
+
+    error_tag_id = get_or_create_tag_id(Config.PAPERLESS_ERROR_TAG)
+    max_recoveries = max(0, Config.PAPERLESS_MAX_RECOVERIES)
+    ledger = _load_recovery_ledger()
+
+    for doc in stale:
+        doc_id = doc.get("id")
+        if not doc_id:
+            continue
+        key = str(doc_id)
+        count = ledger.get(key, 0)
+        current_tags = get_tag_ids_from_doc(doc)
+
+        if count > max_recoveries:
+            # Already gave up on this one ("process all" mode keeps it parked).
+            logger.debug("[DOC:%s] Stale claim already abandoned, leaving it parked", doc_id)
+            continue
+
+        new_tags = set(current_tags)
+        if count < max_recoveries:
+            new_tags.discard(processing_tag_id)
+            action = f"released stale processing claim (recovery {count + 1}/{max_recoveries}); re-queued"
+            level = logging.WARNING
+            new_count: int | None = count + 1
+        else:
+            if error_tag_id:
+                new_tags.add(error_tag_id)
+            if input_tag_id:
+                new_tags.discard(processing_tag_id)
+                new_tags.discard(input_tag_id)
+                new_count = None  # left the queue; re-tagging starts fresh
+                parked = "removed from the queue; re-apply the input tag to retry"
+            else:
+                new_count = max_recoveries + 1  # keep it parked under the processing tag
+                parked = "left parked with the processing tag; remove it to retry"
+            action = (
+                f"interrupted {max_recoveries} time(s) already, giving up: "
+                f"{'error tag applied, ' if error_tag_id else ''}{parked}"
+            )
+            level = logging.ERROR
+
+        if Config.PAPERLESS_DRY_RUN:
+            logger.info("[DOC:%s] DRY RUN: would have %s -> tags %s", doc_id, action, sorted(new_tags))
+            continue
+
+        try:
+            resp = SESSION.patch(
+                f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/",
+                json={"tags": sorted(new_tags)},
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            logger.error("[DOC:%s] Failed to release stale processing claim: %s", doc_id, exc)
+            continue
+
+        logger.log(level, "[DOC:%s] %s: %s", doc_id, doc.get("title", "untitled"), action)
+        if new_count is None:
+            ledger.pop(key, None)
+        else:
+            ledger[key] = new_count
+        _save_recovery_ledger(ledger)
+        HEARTBEAT.beat()
 
 
 def process_document(doc: dict) -> None:
@@ -724,6 +874,7 @@ def process_document(doc: dict) -> None:
                         )
                         cleanup_resp.raise_for_status()
                         logger.info("[DOC:%s] Updated tags after failure -> %s", doc_id, sorted(updated_tags))
+                    _clear_recovery_count(doc_id)
                 except Exception as tag_exc:  # noqa: BLE001
                     logger.error("[DOC:%s] Failed to update tags after failure: %s", doc_id, tag_exc)
             return
@@ -766,6 +917,7 @@ def process_document(doc: dict) -> None:
         patch_resp.raise_for_status()
         logger.info("[DOC:%s] Updated (chars=%d, tags=%s)", doc_id, len(extracted_text), sorted(final_tags))
         _delete_cached_text(doc_id, checksum)
+        _clear_recovery_count(doc_id)
     except requests.RequestException as exc:
         err_resp = getattr(exc, "response", None)
         detail = err_resp.text[:500] if err_resp is not None else ""
@@ -897,6 +1049,10 @@ def main() -> None:
     logger.info("PAPERLESS_PROCESSED_TAG : %s", Config.PAPERLESS_PROCESSED_TAG)
     logger.info("PAPERLESS_REPROCESS    : %s", Config.PAPERLESS_REPROCESS)
     logger.info("PAPERLESS_DRY_RUN      : %s", Config.PAPERLESS_DRY_RUN)
+    logger.info(
+        "STALE CLAIM RECOVERY   : %s",
+        f"on (max {Config.PAPERLESS_MAX_RECOVERIES})" if Config.PAPERLESS_RECOVER_STALE_CLAIMS else "off",
+    )
     logger.info("PAPERLESS_RUN_MODE     : %s", Config.PAPERLESS_RUN_MODE)
     logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
@@ -917,6 +1073,7 @@ def main() -> None:
         HEARTBEAT.set_busy(True)
         try:
             logger.info("=== Starting OCR run ===")
+            recover_stale_claims()
             docs = fetch_candidate_documents()
             logger.info("Found %d document(s) to process", len(docs))
 
