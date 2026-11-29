@@ -8,6 +8,16 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Optional webhook trigger. `PAPERLESS_TRIGGER_MODE=webhook` (default
+  stays `poll`) serves `POST /trigger` on `PAPERLESS_HEALTH_PORT` so a
+  paperless-ngx Workflow Webhook action can start a run immediately when a
+  document is tagged. `PAPERLESS_INTERVAL_SECONDS` remains as a fallback
+  poll (`0` = webhook only). Optional `PAPERLESS_WEBHOOK_TOKEN` shared
+  secret. Triggers that arrive mid-run coalesce into one re-poll, and
+  `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` (default 60) spaces webhook-triggered
+  runs so the worker's own tag edits can't drive a tight retry loop. Invalid
+  trigger settings (unknown mode, `0` interval in poll mode) now fail at
+  startup instead of busy-looping.
 - Stale processing-claim recovery. At the start of every poll, documents
   still carrying both the input tag and `PAPERLESS_PROCESSING_TAG` (left by
   a worker killed mid-document) have the processing tag removed and are

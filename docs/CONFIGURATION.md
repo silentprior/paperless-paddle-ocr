@@ -33,7 +33,10 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit) |
-| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode |
+| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only). `0` is rejected in `poll` mode |
+| `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [the README](../README.md#3-optional-start-ocr-instantly-with-a-paperless-webhook) for the paperless Workflow setup |
+| `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Optional shared secret for `POST /trigger`. When set, requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401 |
+| `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum seconds between the end of a run and a webhook-triggered run. Prevents the worker's own tag edits (which also fire the paperless workflow) from causing a tight retry loop, e.g. on a document whose final update keeps failing. `0` disables |
 | `PAPERLESS_DELAY_SECONDS` | `1` | Seconds to sleep between documents within a run |
 | `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API to become reachable at boot |
 | `PAPERLESS_HEALTH_PORT` | `8080` | Port for the internal `/health` endpoint used by the Docker `HEALTHCHECK` |

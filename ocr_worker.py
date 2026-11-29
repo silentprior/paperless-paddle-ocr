@@ -53,7 +53,22 @@ Run behaviour
 PAPERLESS_RUN_MODE          "daemon" (loop forever) or "oneshot" (run once
                              and exit). Default: daemon
 PAPERLESS_INTERVAL_SECONDS  Seconds between polling runs in daemon mode
-                             (default: 3600)
+                             (default: 3600). In webhook trigger mode this
+                             is the fallback poll interval; 0 disables the
+                             fallback (webhook-only).
+PAPERLESS_TRIGGER_MODE      What starts a run in daemon mode: "poll"
+                             (timer only, default) or "webhook" (POST
+                             /trigger on PAPERLESS_HEALTH_PORT starts a run
+                             immediately, with the timer as a fallback)
+PAPERLESS_WEBHOOK_TOKEN     Optional shared secret for POST /trigger. When
+                             set, requests must send "Authorization: Bearer
+                             <token>" or "X-Webhook-Token: <token>"
+PAPERLESS_WEBHOOK_COOLDOWN_SECONDS
+                            Minimum seconds between the end of one run and
+                             a webhook-triggered run (default: 60). Stops
+                             the worker's own tag edits, which also fire
+                             the paperless workflow, from causing a tight
+                             retry loop. 0 disables the cooldown.
 PAPERLESS_DELAY_SECONDS     Seconds to sleep between processing documents,
                              to avoid hammering the API (default: 1)
 PAPERLESS_STARTUP_TIMEOUT   Seconds to wait for the paperless API to become
@@ -108,6 +123,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -163,6 +179,9 @@ class Config:
     PAPERLESS_STARTUP_TIMEOUT = int(os.environ.get("PAPERLESS_STARTUP_TIMEOUT", "60"))
     PAPERLESS_HEALTH_PORT = int(os.environ.get("PAPERLESS_HEALTH_PORT", "8080"))
     PAPERLESS_HEALTH_STALE_SECONDS = int(os.environ.get("PAPERLESS_HEALTH_STALE_SECONDS", "1800"))
+    PAPERLESS_TRIGGER_MODE = os.environ.get("PAPERLESS_TRIGGER_MODE", "poll").strip().lower()
+    PAPERLESS_WEBHOOK_TOKEN = os.environ.get("PAPERLESS_WEBHOOK_TOKEN", "") or None
+    PAPERLESS_WEBHOOK_COOLDOWN_SECONDS = int(os.environ.get("PAPERLESS_WEBHOOK_COOLDOWN_SECONDS", "60"))
 
     # OCR engine
     OCR_LANG = os.environ.get("OCR_LANG", "en")
@@ -942,21 +961,115 @@ def process_document(doc: dict) -> None:
 # ---------------------------------------------------------------------------
 # Healthcheck HTTP server
 # ---------------------------------------------------------------------------
+TRIGGER_MODES = ("poll", "webhook")
+# Largest webhook body we drain before answering 413. The payload is never
+# used (the worker re-queries paperless by tag), so this only needs to fit
+# a normal JSON/form body, not an attached document.
+TRIGGER_MAX_BODY_BYTES = 1024 * 1024
+
+
+class WakeSignal:
+    """Wakes the daemon loop early when a webhook arrives.
+
+    Wraps a ``threading.Event``. ``request()`` is called from the HTTP
+    thread; ``wait()`` replaces the main loop's sleep between runs. Any
+    number of requests that arrive during a run (or during one wait)
+    coalesce into a single wake-up, so a burst of webhooks starts exactly
+    one extra run rather than queueing one per request.
+    """
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def request(self) -> None:
+        """Ask the main loop to start a run as soon as it is idle."""
+        self._event.set()
+
+    def wait(self, timeout: float | None) -> bool:
+        """Block until a run is requested or ``timeout`` seconds pass
+        (``None`` waits indefinitely). Returns True if woken by a request.
+        Clears the pending request so the next wait blocks again."""
+        triggered = self._event.wait(timeout)
+        self._event.clear()
+        return triggered
+
+
+WAKE = WakeSignal()
+
+
+def _token_matches(handler: BaseHTTPRequestHandler, token: str) -> bool:
+    """True if the request carries ``token`` as a Bearer token or in the
+    X-Webhook-Token header. Uses a constant-time comparison."""
+    candidates = []
+    auth = handler.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        candidates.append(auth[7:].strip())
+    header_token = handler.headers.get("X-Webhook-Token")
+    if header_token is not None:
+        candidates.append(header_token.strip())
+    expected = token.encode()
+    return any(hmac.compare_digest(c.encode(), expected) for c in candidates)
+
+
 class HealthHandler(BaseHTTPRequestHandler):
-    """Serves /health: 200 "OK" while the worker is idle or progressing,
+    """Serves the worker's small HTTP API.
+
+    ``GET /health``: 200 "OK" while the worker is idle or progressing,
     503 "STALE: ..." when a run has made no progress for longer than
-    PAPERLESS_HEALTH_STALE_SECONDS (see ``Heartbeat``)."""
+    PAPERLESS_HEALTH_STALE_SECONDS (see ``Heartbeat``).
+
+    ``POST /trigger`` (only when PAPERLESS_TRIGGER_MODE=webhook): wakes the
+    main loop so it polls paperless immediately. Answers 202 "queued";
+    401 if PAPERLESS_WEBHOOK_TOKEN is set and not presented; 413 if the
+    body exceeds TRIGGER_MAX_BODY_BYTES. In poll mode it is a 404.
+    """
+
+    def _reply(self, status: int, body: bytes = b"") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
 
     def do_GET(self):  # noqa: N802 - required by BaseHTTPRequestHandler
         if self.path == "/health":
             healthy, detail = HEARTBEAT.status(Config.PAPERLESS_HEALTH_STALE_SECONDS)
-            self.send_response(200 if healthy else 503)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"OK" if healthy else f"STALE: {detail}".encode())
+            self._reply(200 if healthy else 503, b"OK" if healthy else f"STALE: {detail}".encode())
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._reply(404)
+
+    def do_POST(self):  # noqa: N802 - required by BaseHTTPRequestHandler
+        # Ignore any query string paperless adds from the webhook "params".
+        if self.path.split("?", 1)[0] != "/trigger" or Config.PAPERLESS_TRIGGER_MODE != "webhook":
+            self._reply(404)
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._reply(400, b"invalid Content-Length")
+            return
+        if length < 0 or length > TRIGGER_MAX_BODY_BYTES:
+            self._reply(413, b"body too large (disable 'include document' on the webhook)")
+            return
+        # Drain the body even though it is unused: closing a socket with
+        # unread data can make the client see a connection reset.
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+        if Config.PAPERLESS_WEBHOOK_TOKEN and not _token_matches(self, Config.PAPERLESS_WEBHOOK_TOKEN):
+            logger.warning("Rejected /trigger from %s: missing or wrong token", self.client_address[0])
+            self._reply(401, b"unauthorized")
+            return
+
+        WAKE.request()
+        logger.info("Run requested via webhook from %s", self.client_address[0])
+        self._reply(202, b"queued")
 
     def log_message(self, format, *args):  # noqa: A002 - silence per-request logs
         pass
@@ -1033,12 +1146,75 @@ def acquire_singleton_lock() -> None:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def validate_trigger_config() -> str | None:
+    """Return an error message if the trigger settings can't work, else None.
+
+    Only daemon mode is checked: oneshot runs once and never waits.
+    """
+    if Config.PAPERLESS_RUN_MODE == "oneshot":
+        return None
+    if Config.PAPERLESS_TRIGGER_MODE not in TRIGGER_MODES:
+        return (
+            f"PAPERLESS_TRIGGER_MODE must be one of {', '.join(TRIGGER_MODES)} "
+            f"(got {Config.PAPERLESS_TRIGGER_MODE!r})."
+        )
+    if Config.PAPERLESS_INTERVAL_SECONDS < 0:
+        return "PAPERLESS_INTERVAL_SECONDS must not be negative."
+    if Config.PAPERLESS_WEBHOOK_COOLDOWN_SECONDS < 0:
+        return "PAPERLESS_WEBHOOK_COOLDOWN_SECONDS must not be negative."
+    if Config.PAPERLESS_TRIGGER_MODE == "poll" and Config.PAPERLESS_INTERVAL_SECONDS == 0:
+        return (
+            "PAPERLESS_INTERVAL_SECONDS=0 disables polling, which is only valid with "
+            "PAPERLESS_TRIGGER_MODE=webhook."
+        )
+    return None
+
+
+def wait_for_next_run(run_ended_at: float) -> bool:
+    """Block the daemon loop until the next run should start.
+
+    Returns on the fallback timer (``next_wait_timeout``) or on a webhook.
+    A webhook-triggered run never starts sooner than
+    PAPERLESS_WEBHOOK_COOLDOWN_SECONDS after the previous run ended
+    (``run_ended_at``, a ``time.monotonic()`` value). This breaks the
+    feedback loop where the worker's own tag edits fire the paperless
+    workflow again: e.g. a document whose final update keeps failing gets
+    its processing tag removed, which is a "Document Updated" event that
+    would otherwise re-trigger an immediate retry, forever. Webhooks that
+    arrive during the cooldown are folded into the run that follows it.
+
+    Returns True if the run was triggered by a webhook.
+    """
+    timeout = next_wait_timeout()
+    logger.debug("Waiting %s ...", f"up to {timeout:g}s" if timeout else "for a webhook")
+    # In poll mode nothing calls WAKE.request(), so this is a plain sleep.
+    triggered = WAKE.wait(timeout)
+    if triggered and Config.PAPERLESS_WEBHOOK_COOLDOWN_SECONDS > 0:
+        remaining = Config.PAPERLESS_WEBHOOK_COOLDOWN_SECONDS - (time.monotonic() - run_ended_at)
+        if remaining > 0:
+            logger.info("Webhook received; starting run after %.0fs cooldown", remaining)
+            time.sleep(remaining)
+            # Requests that arrived during the cooldown are served by this run.
+            WAKE.wait(0)
+    return triggered
+
+
+def next_wait_timeout() -> float | None:
+    """Seconds the daemon loop waits between runs; None means wait for a
+    webhook only (webhook mode with the fallback poll disabled)."""
+    return Config.PAPERLESS_INTERVAL_SECONDS or None
+
+
 def main() -> None:
     if not Config.PAPERLESS_BASE_URL:
         logger.error("PAPERLESS_BASE_URL is required.")
         sys.exit(1)
     if not Config.PAPERLESS_API_TOKEN:
         logger.error("PAPERLESS_API_TOKEN is required.")
+        sys.exit(1)
+    trigger_error = validate_trigger_config()
+    if trigger_error:
+        logger.error(trigger_error)
         sys.exit(1)
 
     logger.info("=== Configuration ===")
@@ -1054,6 +1230,16 @@ def main() -> None:
         f"on (max {Config.PAPERLESS_MAX_RECOVERIES})" if Config.PAPERLESS_RECOVER_STALE_CLAIMS else "off",
     )
     logger.info("PAPERLESS_RUN_MODE     : %s", Config.PAPERLESS_RUN_MODE)
+    if Config.PAPERLESS_TRIGGER_MODE == "webhook":
+        logger.info(
+            "TRIGGER                : webhook (POST /trigger on :%d, token %s, cooldown %ds), fallback poll %s",
+            Config.PAPERLESS_HEALTH_PORT,
+            "required" if Config.PAPERLESS_WEBHOOK_TOKEN else "not set",
+            Config.PAPERLESS_WEBHOOK_COOLDOWN_SECONDS,
+            f"every {Config.PAPERLESS_INTERVAL_SECONDS}s" if Config.PAPERLESS_INTERVAL_SECONDS else "off",
+        )
+    else:
+        logger.info("TRIGGER                : poll every %ds", Config.PAPERLESS_INTERVAL_SECONDS)
     logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
     logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
@@ -1091,8 +1277,7 @@ def main() -> None:
             logger.info("Oneshot mode - exiting.")
             break
 
-        logger.debug("Sleeping for %ds ...", Config.PAPERLESS_INTERVAL_SECONDS)
-        time.sleep(Config.PAPERLESS_INTERVAL_SECONDS)
+        wait_for_next_run(run_ended_at=time.monotonic())
 
 
 if __name__ == "__main__":
