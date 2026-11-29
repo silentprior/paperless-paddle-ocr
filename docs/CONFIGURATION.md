@@ -47,6 +47,8 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `OCR_ENGINE` | `paddle` | Inference backend: `paddle` \| `onnxruntime` \| `openvino`. `openvino` is notably faster on Intel CPUs but requires the `openvino` package (see `requirements.txt`) |
 | `OCR_ENABLE_MKLDNN` | `false` | Enable the oneDNN CPU backend. Off by default — it can crash on some CPU/model combinations |
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference |
+| `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
+| `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, and where extracted OCR text is cached (under `results/`) before a paperless update. Mount this as a volume so models survive restarts/rebuilds and OCR results survive a failed update — see [Troubleshooting](#troubleshooting) |
 

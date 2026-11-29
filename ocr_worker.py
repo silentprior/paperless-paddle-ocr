@@ -72,6 +72,13 @@ OCR_ENABLE_MKLDNN   Enable the oneDNN CPU backend ("true"/"false",
                      default: false — oneDNN can crash on some CPU/model
                      combinations)
 OCR_THREADS         CPU threads PaddleOCR should use (default: 4)
+OCR_DOC_ORIENTATION Classify and correct whole-page rotation (0/90/180/270)
+                     before OCR ("true"/"false", default: true). Loads the
+                     PP-LCNet_x1_0_doc_ori model.
+OCR_DOC_UNWARPING   Straighten curved/warped pages (e.g. phone photos of
+                     books) before OCR with the UVDoc model ("true"/"false",
+                     default: true). Adds noticeable time per page and can
+                     slightly degrade flat scans and digital PDFs.
 OCR_PROGRESS_PERCENT
                     Log an INFO progress line (pages done, elapsed, ETA)
                      each time a multi-page PDF crosses this percentage
@@ -154,6 +161,8 @@ class Config:
     OCR_ENGINE = os.environ.get("OCR_ENGINE", "paddle").lower()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = int(os.environ.get("OCR_THREADS", "4"))
+    OCR_DOC_ORIENTATION = _env_bool("OCR_DOC_ORIENTATION", True)
+    OCR_DOC_UNWARPING = _env_bool("OCR_DOC_UNWARPING", True)
     OCR_PROGRESS_PERCENT = int(os.environ.get("OCR_PROGRESS_PERCENT", "25"))
     OCR_CACHE_DIR = Path(os.environ.get("OCR_CACHE_DIR", "/app/.paddle_cache"))
 
@@ -346,14 +355,21 @@ def get_ocr_engine() -> PaddleOCR:
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
         logger.info(
-            "Initialising PaddleOCR PP-OCRv6 (lang=%s, tier=%s, engine=%s, threads=%s)",
+            "Initialising PaddleOCR PP-OCRv6 (lang=%s, tier=%s, engine=%s, threads=%s, "
+            "doc_orientation=%s, doc_unwarping=%s)",
             Config.OCR_LANG,
             Config.OCR_TIER,
             Config.OCR_ENGINE,
             Config.OCR_THREADS,
+            Config.OCR_DOC_ORIENTATION,
+            Config.OCR_DOC_UNWARPING,
         )
         kwargs = dict(
             lang=Config.OCR_LANG,
+            # Page-level preprocessing. When disabled, PaddleOCR skips loading
+            # the PP-LCNet_x1_0_doc_ori / UVDoc models entirely.
+            use_doc_orientation_classify=Config.OCR_DOC_ORIENTATION,
+            use_doc_unwarping=Config.OCR_DOC_UNWARPING,
             use_textline_orientation=True,
             text_detection_model_name=f"PP-OCRv6_{Config.OCR_TIER}_det",
             text_recognition_model_name=f"PP-OCRv6_{Config.OCR_TIER}_rec",
@@ -884,6 +900,7 @@ def main() -> None:
     logger.info("PAPERLESS_RUN_MODE     : %s", Config.PAPERLESS_RUN_MODE)
     logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
+    logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
     logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")
     logger.info(
         "HTTP timeout / stale   : %ss / %ss",

@@ -36,6 +36,8 @@ services:
       OCR_ENGINE: "paddle"       # paddle | onnxruntime | openvino
       OCR_ENABLE_MKLDNN: "false"
       OCR_THREADS: "4"
+      OCR_DOC_ORIENTATION: "true"  # fix whole-page rotation before OCR
+      OCR_DOC_UNWARPING: "true"    # straighten warped pages (slow); "false" for flat scans
       OCR_PROGRESS_PERCENT: "25"   # progress log every N% of a PDF; 0 disables
       OCR_CACHE_DIR: "/app/.paddle_cache"
 

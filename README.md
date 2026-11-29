@@ -103,6 +103,7 @@ Most commonly changed:
 | `OCR_TIER` | `small` | Model tier: `tiny` \| `small` \| `medium` |
 | `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
+| `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc); `false` is faster for flat scans |
 | `OCR_PROGRESS_PERCENT` | `25` | Log progress every N% of a multi-page PDF; `0` disables |
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress this long; `0` disables |
 
