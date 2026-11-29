@@ -1,12 +1,17 @@
-.PHONY: help install lint format typecheck test check build run compose-up compose-down clean
+.PHONY: help install lock lint format typecheck test check build run compose-up compose-down clean
 
 IMAGE ?= paperless-paddle-ocr:dev
 
 help:
-	@echo "Targets: install lint format typecheck test check build run compose-up compose-down clean"
+	@echo "Targets: install lock lint format typecheck test check build run compose-up compose-down clean"
 
 install:
 	pip install -r requirements-dev.txt
+
+# Re-resolve requirements.in into the hashed requirements.txt lockfile.
+# Run this under Python 3.13 on linux x86_64 so the lock matches the image.
+lock:
+	pip-compile --upgrade --generate-hashes --allow-unsafe --strip-extras -o requirements.txt requirements.in
 
 lint:
 	ruff check .
