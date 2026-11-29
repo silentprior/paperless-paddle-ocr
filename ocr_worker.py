@@ -52,6 +52,12 @@ PAPERLESS_STARTUP_TIMEOUT   Seconds to wait for the paperless API to become
                              reachable before giving up (default: 60)
 PAPERLESS_HEALTH_PORT       Port for the internal /health endpoint used by
                              the Docker HEALTHCHECK (default: 8080)
+PAPERLESS_HEALTH_STALE_SECONDS
+                            While a run is in progress, /health returns 503
+                             if the worker has made no progress (no page
+                             OCR'd, no API step finished) for this many
+                             seconds (default: 1800). Idle time between
+                             polls is always healthy. 0 disables the check.
 
 OCR engine (PaddleOCR PP-OCRv6)
 ---------------------------------
@@ -66,6 +72,10 @@ OCR_ENABLE_MKLDNN   Enable the oneDNN CPU backend ("true"/"false",
                      default: false — oneDNN can crash on some CPU/model
                      combinations)
 OCR_THREADS         CPU threads PaddleOCR should use (default: 4)
+OCR_PROGRESS_PERCENT
+                    Log an INFO progress line (pages done, elapsed, ETA)
+                     each time a multi-page PDF crosses this percentage
+                     (default: 25 -> 25/50/75/100%). 0 disables it.
 OCR_CACHE_DIR       Where PaddleOCR/PaddleX model weights are downloaded to
                      and cached (default: /app/.paddle_cache). Mount this
                      as a volume so models survive container restarts.
@@ -135,6 +145,7 @@ class Config:
     PAPERLESS_DELAY_SECONDS = float(os.environ.get("PAPERLESS_DELAY_SECONDS", "1.0"))
     PAPERLESS_STARTUP_TIMEOUT = int(os.environ.get("PAPERLESS_STARTUP_TIMEOUT", "60"))
     PAPERLESS_HEALTH_PORT = int(os.environ.get("PAPERLESS_HEALTH_PORT", "8080"))
+    PAPERLESS_HEALTH_STALE_SECONDS = int(os.environ.get("PAPERLESS_HEALTH_STALE_SECONDS", "1800"))
 
     # OCR engine
     OCR_LANG = os.environ.get("OCR_LANG", "en")
@@ -143,6 +154,7 @@ class Config:
     OCR_ENGINE = os.environ.get("OCR_ENGINE", "paddle").lower()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = int(os.environ.get("OCR_THREADS", "4"))
+    OCR_PROGRESS_PERCENT = int(os.environ.get("OCR_PROGRESS_PERCENT", "25"))
     OCR_CACHE_DIR = Path(os.environ.get("OCR_CACHE_DIR", "/app/.paddle_cache"))
 
     LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -217,6 +229,113 @@ _TAG_ID_CACHE: dict[str, int] = {}
 
 
 # ---------------------------------------------------------------------------
+# Liveness heartbeat (read by the /health endpoint)
+# ---------------------------------------------------------------------------
+class Heartbeat:
+    """Thread-safe record of whether the worker is still making progress.
+
+    The main loop marks itself busy for the duration of a run and idle while
+    it sleeps between polls. While busy, every unit of forward progress (a
+    page OCR'd, an API step finished) calls ``beat()``. The /health handler
+    then reports unhealthy only if a busy worker has gone quiet for longer
+    than ``stale_after`` seconds -- i.e. it is hung, not merely slow.
+    """
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._busy = False
+        self._last_beat = clock()
+
+    def beat(self) -> None:
+        """Record forward progress."""
+        with self._lock:
+            self._last_beat = self._clock()
+
+    def set_busy(self, busy: bool) -> None:
+        """Mark the start (True) or end (False) of a run; also counts as a beat."""
+        with self._lock:
+            self._busy = busy
+            self._last_beat = self._clock()
+
+    def status(self, stale_after: float) -> tuple[bool, str]:
+        """Return (healthy, detail) for a staleness threshold in seconds (<=0 disables)."""
+        with self._lock:
+            busy, last_beat = self._busy, self._last_beat
+        if not busy:
+            return True, "idle"
+        idle_for = self._clock() - last_beat
+        if stale_after > 0 and idle_for > stale_after:
+            return False, f"no progress for {idle_for:.0f}s (threshold {stale_after:.0f}s)"
+        return True, f"busy, last progress {idle_for:.0f}s ago"
+
+
+HEARTBEAT = Heartbeat()
+
+
+# ---------------------------------------------------------------------------
+# OCR progress logging (GitHub issue #29)
+# ---------------------------------------------------------------------------
+def _format_duration(seconds: float) -> str:
+    """Format seconds compactly, e.g. 42s, 3m05s, 2h07m09s."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+class ProgressTracker:
+    """Log INFO progress lines at fixed percentage milestones of a multi-page OCR.
+
+    With ``percent=25`` a line is logged as the document crosses 25, 50, 75
+    and 100% of its pages. Each line shows pages done/total, elapsed time and
+    an ETA computed from the running average time per page -- a liveness
+    signal rather than a precise estimate. If one page crosses several
+    milestones at once (short documents) only one line is logged. Tracking
+    is disabled when ``percent`` <= 0 or the document has fewer than two
+    pages, since there is nothing to report part-way through.
+    """
+
+    def __init__(self, doc_id: int | None, total_pages: int, percent: int, clock=time.monotonic) -> None:
+        self.doc_id = doc_id
+        self.total_pages = total_pages
+        self.percent = min(percent, 100)
+        self._clock = clock
+        self._start = clock()
+        self._next_milestone = float(self.percent)
+
+    @property
+    def enabled(self) -> bool:
+        return self.percent > 0 and self.total_pages >= 2
+
+    def page_done(self, pages_done: int) -> None:
+        """Report that ``pages_done`` pages have been OCR'd so far."""
+        if not self.enabled:
+            return
+        done_pct = pages_done * 100 / self.total_pages
+        if done_pct < self._next_milestone:
+            return
+        while self._next_milestone <= done_pct:
+            self._next_milestone += self.percent
+
+        elapsed = self._clock() - self._start
+        remaining = elapsed / pages_done * (self.total_pages - pages_done)
+        logger.info(
+            "[DOC:%s] OCR progress: %d/%d pages (%d%%), elapsed %s, ETA %s",
+            self.doc_id,
+            pages_done,
+            self.total_pages,
+            int(done_pct),
+            _format_duration(elapsed),
+            _format_duration(remaining),
+        )
+
+
+# ---------------------------------------------------------------------------
 # PaddleOCR engine (lazy singleton)
 # ---------------------------------------------------------------------------
 _OCR_ENGINE: PaddleOCR | None = None
@@ -282,20 +401,39 @@ def iter_pdf_page_images(pdf_bytes: bytes, dpi: int):
         doc.close()
 
 
-def extract_text(file_content: bytes, mime_type: str) -> str:
-    """Extract text from a PDF or image using PaddleOCR PP-OCRv6."""
+def pdf_page_count(pdf_bytes: bytes) -> int:
+    """Return the number of pages in a PDF without rendering anything."""
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        return doc.page_count
+    finally:
+        doc.close()
+
+
+def extract_text(file_content: bytes, mime_type: str, doc_id: int | None = None) -> str:
+    """Extract text from a PDF or image using PaddleOCR PP-OCRv6.
+
+    ``doc_id`` is only used to prefix progress log lines for multi-page PDFs
+    (see ``ProgressTracker`` / ``OCR_PROGRESS_PERCENT``). Every finished page
+    also beats the health heartbeat.
+    """
     ocr = get_ocr_engine()
     parts: list[str] = []
 
     if mime_type == "application/pdf":
+        total_pages = pdf_page_count(file_content)
+        progress = ProgressTracker(doc_id, total_pages, Config.OCR_PROGRESS_PERCENT)
+        logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, Config.OCR_DPI)
         for page_num, image in iter_pdf_page_images(file_content, Config.OCR_DPI):
             try:
                 text, avg_conf = ocr_image(ocr, image)
                 conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
-                logger.debug("Page %d: %d word(s)%s", page_num, len(text.split()), conf_str)
+                logger.debug("[DOC:%s] Page %d: %d word(s)%s", doc_id, page_num, len(text.split()), conf_str)
                 parts.append(text)
             finally:
                 image.close()
+            HEARTBEAT.beat()
+            progress.page_done(page_num)
     else:
         image = Image.open(io.BytesIO(file_content))
         try:
@@ -303,6 +441,7 @@ def extract_text(file_content: bytes, mime_type: str) -> str:
             parts.append(text)
         finally:
             image.close()
+        HEARTBEAT.beat()
 
     return "\n\n".join(p for p in parts if p)
 
@@ -469,6 +608,7 @@ def process_document(doc: dict) -> None:
         return
 
     logger.info("[DOC:%s] Starting processing: %s", doc_id, title)
+    HEARTBEAT.beat()
     input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
 
     download_url = f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/download/"
@@ -480,6 +620,7 @@ def process_document(doc: dict) -> None:
         return
 
     file_content = resp.content
+    HEARTBEAT.beat()
     mime_type = resp.headers.get("Content-Type", "").split(";")[0].strip()
 
     if mime_type not in OCR_MIME_TYPES:
@@ -544,7 +685,7 @@ def process_document(doc: dict) -> None:
         extracted_text = cached_text
     else:
         try:
-            extracted_text = extract_text(file_content, mime_type)
+            extracted_text = extract_text(file_content, mime_type, doc_id=doc_id)
             _save_cached_text(doc_id, checksum, extracted_text)
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
             logger.error("[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=True)
@@ -634,11 +775,17 @@ def process_document(doc: dict) -> None:
 # Healthcheck HTTP server
 # ---------------------------------------------------------------------------
 class HealthHandler(BaseHTTPRequestHandler):
+    """Serves /health: 200 "OK" while the worker is idle or progressing,
+    503 "STALE: ..." when a run has made no progress for longer than
+    PAPERLESS_HEALTH_STALE_SECONDS (see ``Heartbeat``)."""
+
     def do_GET(self):  # noqa: N802 - required by BaseHTTPRequestHandler
         if self.path == "/health":
-            self.send_response(200)
+            healthy, detail = HEARTBEAT.status(Config.PAPERLESS_HEALTH_STALE_SECONDS)
+            self.send_response(200 if healthy else 503)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"OK")
+            self.wfile.write(b"OK" if healthy else f"STALE: {detail}".encode())
         else:
             self.send_response(404)
             self.end_headers()
@@ -737,6 +884,12 @@ def main() -> None:
     logger.info("PAPERLESS_RUN_MODE     : %s", Config.PAPERLESS_RUN_MODE)
     logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
+    logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")
+    logger.info(
+        "HTTP timeout / stale   : %ss / %ss",
+        Config.PAPERLESS_HTTP_TIMEOUT,
+        Config.PAPERLESS_HEALTH_STALE_SECONDS or "(disabled)",
+    )
     logger.info("======================")
 
     acquire_singleton_lock()
@@ -744,6 +897,7 @@ def main() -> None:
     start_health_server()
 
     while True:
+        HEARTBEAT.set_busy(True)
         try:
             logger.info("=== Starting OCR run ===")
             docs = fetch_candidate_documents()
@@ -756,6 +910,8 @@ def main() -> None:
             logger.info("=== Run completed ===")
         except Exception as exc:  # noqa: BLE001 - keep the daemon alive
             logger.error("Run failed: %s", exc, exc_info=True)
+        finally:
+            HEARTBEAT.set_busy(False)
 
         if Config.PAPERLESS_RUN_MODE == "oneshot":
             logger.info("Oneshot mode - exiting.")

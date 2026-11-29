@@ -194,7 +194,7 @@ def test_process_document_removes_processing_tag_when_final_update_fails(monkeyp
     monkeypatch.setattr(
         ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
     )
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *args: "hello world")
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
 
     import requests
 
