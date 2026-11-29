@@ -111,6 +111,7 @@ Most commonly changed:
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
 | `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | Re-queue documents left with the processing tag by an interrupted worker (single worker only) |
 | `PAPERLESS_MAX_RECOVERIES` | `3` | Interruptions per document before giving up with the error tag |
+| `OCR_DOC_ORIENTATION` | `true` | Fix whole-page rotation before OCR; `false` if pages are always upright |
 | `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc); `false` is faster for flat scans |
 | `OCR_PROGRESS_PERCENT` | `25` | Log progress every N% of a multi-page PDF; `0` disables |
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress this long; `0` disables |
