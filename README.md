@@ -67,19 +67,25 @@ you configure and writes extracted text back into the document's content.
 
 ## How it works
 
-1. Poll paperless-ngx for documents matching `PAPERLESS_INPUT_TAG` that
+1. Release stale claims: any document still carrying both
+   `PAPERLESS_INPUT_TAG` and `PAPERLESS_PROCESSING_TAG` was left behind by an
+   interrupted worker (restart, OOM kill, image update), so the processing
+   tag is removed and the document re-queued. After
+   `PAPERLESS_MAX_RECOVERIES` interruptions it gets the error tag instead
+   (see [Stale claims](docs/CONFIGURATION.md#documents-stuck-with-the-processing-tag))
+2. Poll paperless-ngx for documents matching `PAPERLESS_INPUT_TAG` that
   don't have `PAPERLESS_PROCESSING_TAG` and, unless `PAPERLESS_REPROCESS=true`,
   don't have `PAPERLESS_PROCESSED_TAG`
-2. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
-3. Download each matching document
-4. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
+3. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
+4. Download each matching document
+5. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
    the image directly
-5. Run PaddleOCR PP-OCRv6 over each page/image
-6. `PATCH` the document's `content` field in paperless-ngx with the
+6. Run PaddleOCR PP-OCRv6 over each page/image
+7. `PATCH` the document's `content` field in paperless-ngx with the
   extracted text, remove the processing tag and the input tag, and apply the
   processed/output tag. On OCR failure, remove the processing tag and apply the error tag; on
   final-update failure, make a best-effort attempt to remove the processing tag.
-7. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
+8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
    (oneshot mode)
 
 ## Configuration
@@ -103,6 +109,8 @@ Most commonly changed:
 | `OCR_TIER` | `small` | Model tier: `tiny` \| `small` \| `medium` |
 | `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
+| `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | Re-queue documents left with the processing tag by an interrupted worker (single worker only) |
+| `PAPERLESS_MAX_RECOVERIES` | `3` | Interruptions per document before giving up with the error tag |
 | `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc); `false` is faster for flat scans |
 | `OCR_PROGRESS_PERCENT` | `25` | Log progress every N% of a multi-page PDF; `0` disables |
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress this long; `0` disables |
@@ -147,6 +155,9 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full workflow, and
 ## Status / limitations
 
 - CPU-only by design; no GPU support is wired up
+- Run **one worker per paperless instance**: stale-claim recovery assumes
+  any processing tag it finds at the start of a poll is orphaned. Set
+  `PAPERLESS_RECOVER_STALE_CLAIMS=false` if you run more than one
 - `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels
   on PyPI after 3.2.2
 - Tested against paperless-ngx's documents/tags API; large paperless

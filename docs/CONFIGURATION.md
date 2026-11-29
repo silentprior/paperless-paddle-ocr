@@ -25,6 +25,8 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `PAPERLESS_TRACKING_TAG` | `paddle_processed` | Legacy alias for `PAPERLESS_PROCESSED_TAG`; used only when the preferred variable is unset |
 | `PAPERLESS_REPROCESS` | `false` | If `true`, ignore the processed tag and OCR matching docs again; documents with the processing tag are still skipped |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing anything to paperless |
+| `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of every poll, remove `PAPERLESS_PROCESSING_TAG` from documents an interrupted worker left behind so they are retried. **Assumes one worker per paperless instance**; set `false` if you run several. See [Documents stuck with the processing tag](#documents-stuck-with-the-processing-tag) |
+| `PAPERLESS_MAX_RECOVERIES` | `3` | How many times a document's stale claim is released before giving up: the error tag is applied and the document leaves the queue. `0` gives up on the first interruption |
 
 ## Run behaviour
 
@@ -130,3 +132,40 @@ picks the cached text back up and retries the update immediately rather
 than repeating a potentially multi-hour OCR pass. The cached file is
 deleted automatically after a successful update.
 
+### Documents stuck with the processing tag
+
+Symptom: a document carries both the input tag (`to_ocr`) and
+`paddle_processing`, but the worker isn't working on it, and it is never
+picked up again.
+
+This happens when the worker is killed mid-document — a container restart,
+an OOM kill, an image update or a host reboot — so it never gets to remove
+its temporary processing tag, and every poll skips claimed documents.
+
+With `PAPERLESS_RECOVER_STALE_CLAIMS=true` (the default) the worker fixes
+this itself at the start of every poll. It processes one document at a time
+and only one worker loop runs per container, so at that moment nothing is in
+progress and any such claim is orphaned. It removes the processing tag and
+logs a warning such as:
+
+```
+[DOC:868] PA DHS CHIP Application: released stale processing claim (recovery 1/3); re-queued
+```
+
+The document is then OCR'd again in the same run. If OCR had already
+finished and only the final update was interrupted, the cached result under
+`OCR_CACHE_DIR/results/` is reused instead of repeating OCR.
+
+Each release is counted per document in `OCR_CACHE_DIR/recoveries.json`.
+If the same document is interrupted `PAPERLESS_MAX_RECOVERIES` times (for
+example, a huge PDF that runs the container out of memory every time), the
+worker stops retrying it so it can't crash-loop: it applies
+`PAPERLESS_ERROR_TAG` and removes the processing and input tags. Re-apply the
+input tag to try again with a fresh set of retries. The count is cleared
+whenever a document finishes. If no input tag is configured ("process all"
+mode), the processing tag is kept on abandoned documents instead, because
+removing it would re-queue them immediately; remove it yourself to retry.
+
+Only run one worker per paperless instance with this enabled: a second
+worker's in-progress claims would look orphaned and be released, and both
+workers would OCR the same document.
