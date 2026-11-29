@@ -1,0 +1,85 @@
+"""Heartbeat-backed /health endpoint."""
+
+import threading
+import urllib.error
+import urllib.request
+from http.server import HTTPServer
+
+import pytest
+
+import ocr_worker
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_idle_worker_is_healthy_however_long_it_sleeps():
+    clock = FakeClock()
+    hb = ocr_worker.Heartbeat(clock=clock)
+    hb.set_busy(False)
+    clock.now += 100_000
+    assert hb.status(stale_after=60) == (True, "idle")
+
+
+def test_busy_worker_goes_stale_without_beats():
+    clock = FakeClock()
+    hb = ocr_worker.Heartbeat(clock=clock)
+    hb.set_busy(True)
+    clock.now += 61
+    healthy, detail = hb.status(stale_after=60)
+    assert not healthy
+    assert "no progress for 61s" in detail
+
+
+def test_beat_keeps_busy_worker_healthy():
+    clock = FakeClock()
+    hb = ocr_worker.Heartbeat(clock=clock)
+    hb.set_busy(True)
+    for _ in range(10):
+        clock.now += 50
+        hb.beat()
+    assert hb.status(stale_after=60)[0]
+
+
+def test_zero_threshold_disables_staleness():
+    clock = FakeClock()
+    hb = ocr_worker.Heartbeat(clock=clock)
+    hb.set_busy(True)
+    clock.now += 100_000
+    assert hb.status(stale_after=0)[0]
+
+
+@pytest.fixture
+def health_url():
+    server = HTTPServer(("127.0.0.1", 0), ocr_worker.HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}/health"
+    server.shutdown()
+    server.server_close()
+
+
+def test_health_endpoint_ok(monkeypatch, health_url):
+    monkeypatch.setattr(ocr_worker, "HEARTBEAT", ocr_worker.Heartbeat())
+    with urllib.request.urlopen(health_url, timeout=5) as resp:
+        assert resp.status == 200
+        assert resp.read() == b"OK"
+
+
+def test_health_endpoint_returns_503_when_stale(monkeypatch, health_url):
+    clock = FakeClock()
+    hb = ocr_worker.Heartbeat(clock=clock)
+    hb.set_busy(True)
+    clock.now += 3600
+    monkeypatch.setattr(ocr_worker, "HEARTBEAT", hb)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_HEALTH_STALE_SECONDS", 1800)
+
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        urllib.request.urlopen(health_url, timeout=5)
+    assert excinfo.value.code == 503
+    assert excinfo.value.read().startswith(b"STALE: no progress for 3600s")

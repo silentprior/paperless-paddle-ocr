@@ -53,7 +53,7 @@ deployment is set up.
 ## Testing without the OCR runtime
 
 `paddlepaddle`/`paddleocr`/`pymupdf` are large binary dependencies. Unit
-tests stub them out (see `tests/conftest.py`) so CI can validate the
+tests stub them out (see `tests/conftest.py`) so the suite can validate the
 plumbing (tag handling, pagination, dry-run behavior, config parsing)
 without installing gigabytes of ML runtime. Anything that needs real OCR
 behavior belongs in a manual/integration test against a real paperless-ngx

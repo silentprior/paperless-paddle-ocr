@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-Only the latest tagged release (`latest` / most recent `vX.Y.Z` image on
-Docker Hub) receives security fixes. There is no long-term support branch
+Only the latest image (`latest` / most recent version tag on
+`ghcr.io/upmcplanetracker/paperless-paddle-ocr`) receives security fixes. There is no long-term support branch
 for older versions — please stay on `latest` or a recent tag where possible.
 
 ## Reporting a vulnerability
@@ -31,7 +31,6 @@ Please include:
   control.
 - The container runs as a non-root user (`appuser`, uid 1000) by design;
   please report any behavior that requires or silently falls back to root.
-- Base image and dependency vulnerabilities are tracked via Dependabot, the
-  CI's `pip-audit` step (`.github/workflows/ci.yml`), and a Trivy image
-  scan on release (`.github/workflows/docker-publish.yml`) — if you spot a
-  CVE that isn't yet flagged, a report is still welcome.
+- Base image and dependency vulnerabilities are tracked via Dependabot
+  (pip lockfile, base image, actions). If you spot a CVE that isn't yet
+  flagged, a report is still welcome.

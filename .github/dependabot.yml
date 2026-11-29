@@ -1,5 +1,7 @@
 version: 2
 updates:
+  # requirements.in / requirements.txt are a pip-compile pair; Dependabot
+  # bumps the hashed lockfile within the ranges in requirements.in.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
@@ -11,7 +13,8 @@ updates:
     schedule:
       interval: "weekly"
 
+  # Only the manual build-image workflow uses actions; monthly is plenty.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"

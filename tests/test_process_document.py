@@ -1,6 +1,10 @@
+import hashlib
 from unittest.mock import MagicMock
 
 import ocr_worker
+
+# Cache files are keyed by the sha256 of the downloaded bytes.
+_FAKE_PDF_SHA256 = hashlib.sha256(b"%PDF-fake").hexdigest()
 
 
 def _mock_response(content=b"", headers=None, status_code=200):
@@ -190,7 +194,7 @@ def test_process_document_removes_processing_tag_when_final_update_fails(monkeyp
     monkeypatch.setattr(
         ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
     )
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *args: "hello world")
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
 
     import requests
 
@@ -252,10 +256,10 @@ def test_process_document_caches_text_and_clears_it_on_success(monkeypatch, tmp_
     monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
     monkeypatch.setattr(ocr_worker.SESSION, "patch", MagicMock(return_value=_mock_response()))
 
-    doc = {"id": 999, "title": "Cached Doc", "tags": [], "checksum": "abc123"}
+    doc = {"id": 999, "title": "Cached Doc", "tags": []}
     ocr_worker.process_document(doc)
 
-    cache_path = tmp_path / "999-abc123.txt"
+    cache_path = tmp_path / f"999-{_FAKE_PDF_SHA256}.txt"
     assert not cache_path.exists()
 
 
@@ -288,10 +292,10 @@ def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, 
         MagicMock(side_effect=[claim_response, update_response, cleanup_response]),
     )
 
-    doc = {"id": 999, "title": "Cached Doc", "tags": [], "checksum": "abc123"}
+    doc = {"id": 999, "title": "Cached Doc", "tags": []}
     ocr_worker.process_document(doc)
 
-    cache_path = tmp_path / "999-abc123.txt"
+    cache_path = tmp_path / f"999-{_FAKE_PDF_SHA256}.txt"
     assert cache_path.read_text(encoding="utf-8") == "hello world"
 
     # A second run should reuse the cached text instead of re-running OCR.

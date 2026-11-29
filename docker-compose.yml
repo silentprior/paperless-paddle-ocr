@@ -1,7 +1,7 @@
 services:
   paddle-ocr-worker:
     build: .
-    image: paperless-paddle-ocr:latest
+    image: ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
     container_name: paperless-paddle-ocr
     restart: unless-stopped
 
@@ -10,6 +10,7 @@ services:
       PAPERLESS_BASE_URL: "${PAPERLESS_BASE_URL:-http://paperless-ngx:8000}"
       PAPERLESS_API_TOKEN: "${PAPERLESS_API_TOKEN:-changeme}"
       PAPERLESS_VERIFY_SSL: "false"                      # "true" if using valid certs
+      PAPERLESS_HTTP_TIMEOUT: "300"                      # read timeout (s) for API calls
 
       # --- Tagging / workflow -------------------------------------------
       PAPERLESS_INPUT_TAG: "to_ocr"
@@ -26,6 +27,7 @@ services:
       PAPERLESS_DELAY_SECONDS: "1"
       PAPERLESS_STARTUP_TIMEOUT: "60"
       PAPERLESS_HEALTH_PORT: "8080"
+      PAPERLESS_HEALTH_STALE_SECONDS: "1800"    # 503 if a run stalls this long; 0 disables
 
       # --- OCR engine (PP-OCRv6) ------------------------------------------
       OCR_LANG: "en"
@@ -34,6 +36,7 @@ services:
       OCR_ENGINE: "paddle"       # paddle | onnxruntime | openvino
       OCR_ENABLE_MKLDNN: "false"
       OCR_THREADS: "4"
+      OCR_PROGRESS_PERCENT: "25"   # progress log every N% of a PDF; 0 disables
       OCR_CACHE_DIR: "/app/.paddle_cache"
 
       TZ: "UTC"
