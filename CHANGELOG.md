@@ -7,6 +7,42 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
+`ghcr.io/upmcplanetracker/paperless-paddle-ocr`.
+
+### Added
+- Periodic OCR progress logging for multi-page PDFs: an INFO line at each
+  `OCR_PROGRESS_PERCENT` milestone (default 25, `0` disables) with pages
+  done/total, elapsed time and a running-average ETA, prefixed `[DOC:id]`.
+  ([#29](https://github.com/silentprior/paperless-paddle-ocr/issues/29))
+- `/health` now reflects liveness: it returns 503 when a run has made no
+  progress for `PAPERLESS_HEALTH_STALE_SECONDS` (default 1800, `0`
+  disables). Previously it returned `OK` even if the worker loop had hung.
+- `PAPERLESS_HTTP_TIMEOUT` (default 300s read, 10s connect) applied to
+  every paperless API call. Previously only the startup probe had a
+  timeout, so a stalled download or update could hang the worker forever.
+
+### Changed
+- Base image `python:3.11-slim-bookworm` → `python:3.13-slim-trixie`.
+- Dependencies are now locked: `requirements.in` holds the direct
+  dependency ranges and `requirements.txt` is a hashed pip-compile
+  lockfile installed with `--require-hashes` (`make lock` to regenerate).
+  Resolved at paddlepaddle 3.3.1, paddleocr 3.7.0, numpy 2.3.5,
+  Pillow 13.0.0, pymupdf 1.28.2, requests 2.34.2.
+- Removed the stale `numpy<2` cap and the `paddlepaddle>=2.6` floor
+  (PaddleOCR 3.x requires Paddle 3.x).
+- `pymupdf` capped below 2.0: PyMuPDF 2.x bundles layout-analysis add-ons
+  that pull in onnxruntime, none of which is used for page rendering.
+- Images are `linux/amd64` only and published to GHCR by a manually run
+  **Build image** workflow. The CI workflow, Docker Hub publishing,
+  description sync and Trivy step were removed.
+- `extract_text()` accepts an optional `doc_id` keyword argument.
+
+### Fixed
+- The OCR result cache key no longer depends on a `checksum` field the
+  document list never returns; it now always uses the sha256 of the
+  downloaded file (the effective behaviour before, made explicit).
+
 ## [1.1.0] - 2026-09-30
 
 ### Added

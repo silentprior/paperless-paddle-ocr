@@ -11,6 +11,7 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, no trailing slash |
 | `PAPERLESS_API_TOKEN` | *(required)* | API token (Settings → My Profile → API Token in paperless-ngx) |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
+| `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
 
 ## Tagging / workflow
 
@@ -34,6 +35,7 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `PAPERLESS_DELAY_SECONDS` | `1` | Seconds to sleep between documents within a run |
 | `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API to become reachable at boot |
 | `PAPERLESS_HEALTH_PORT` | `8080` | Port for the internal `/health` endpoint used by the Docker `HEALTHCHECK` |
+| `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | While a run is in progress, `/health` returns 503 if no progress (a page OCR'd, an API step finished) has been made for this many seconds. Idle time between polls is always healthy. `0` disables the check — see [Health check](#health-check) |
 
 ## OCR engine (PaddleOCR PP-OCRv6)
 
@@ -45,6 +47,7 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `OCR_ENGINE` | `paddle` | Inference backend: `paddle` \| `onnxruntime` \| `openvino`. `openvino` is notably faster on Intel CPUs but requires the `openvino` package (see `requirements.txt`) |
 | `OCR_ENABLE_MKLDNN` | `false` | Enable the oneDNN CPU backend. Off by default — it can crash on some CPU/model combinations |
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference |
+| `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, and where extracted OCR text is cached (under `results/`) before a paperless update. Mount this as a volume so models survive restarts/rebuilds and OCR results survive a failed update — see [Troubleshooting](#troubleshooting) |
 
 ## Logging
@@ -59,9 +62,28 @@ The `openvino` Python package isn't installed by default (it adds
 meaningful image size for users who don't need it). To enable
 `OCR_ENGINE=openvino`:
 
-1. Uncomment the `openvino` line in `requirements.txt`
-2. Rebuild the image: `docker compose build`
-3. Set `OCR_ENGINE=openvino` in your environment
+1. Add `openvino` to `requirements.in`
+2. Regenerate the lockfile: `make lock` (Python 3.13, linux x86_64)
+3. Rebuild the image: `docker compose build`
+4. Set `OCR_ENGINE=openvino` in your environment
+
+## Health check
+
+`GET /health` on `PAPERLESS_HEALTH_PORT` returns:
+
+- `200 OK` while the worker is idle between polls, or busy and making
+  progress
+- `503 STALE: no progress for Ns (threshold Ms)` when a run has made no
+  progress for longer than `PAPERLESS_HEALTH_STALE_SECONDS`
+
+"Progress" is any OCR'd page or finished paperless API step, so a slow
+1,000-page PDF stays healthy as long as pages keep completing. A single
+page or API call that blocks past the threshold marks the container
+unhealthy. Pair it with a restart-on-unhealthy policy (for example Podman
+Quadlet `HealthOnFailure=kill` plus `Restart=on-failure`) if you want a
+hung worker restarted automatically. Keep the threshold well above your
+slowest single page and above `PAPERLESS_HTTP_TIMEOUT`, or a restart can
+interrupt a long OCR run that was still progressing.
 
 ## Troubleshooting
 

@@ -6,7 +6,7 @@ process is intentionally lightweight.
 ## Getting set up
 
 ```bash
-git clone https://github.com/silentprior/paperless-paddle-ocr.git
+git clone https://github.com/upmcplanetracker/paperless-paddle-ocr.git
 cd paperless-paddle-ocr
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
@@ -21,8 +21,7 @@ mypy ocr_worker.py    # type check
 pytest                # unit tests
 ```
 
-All four run in CI on every pull request; please make sure they pass
-locally first.
+There is no automated CI; run all four locally before merging.
 
 ## Making changes
 
@@ -38,6 +37,9 @@ locally first.
   to install `paddlepaddle` to run the test suite.
 - If you're changing Docker build behavior, verify `docker build .` and
   `docker compose up` still work end-to-end.
+- Runtime dependencies live in `requirements.in`; never hand-edit the
+  hashed `requirements.txt` lockfile. Regenerate it with `make lock` under
+  Python 3.13 on linux x86_64 (the image's platform).
 
 ## Commit messages / PRs
 
@@ -47,26 +49,15 @@ locally first.
 - Update `CHANGELOG.md` under an `## [Unreleased]` heading for anything
   user-facing (new env var, behavior change, bug fix).
 
-## Releasing (maintainers)
+## Releasing
 
-Releases are tag-driven. Pushing a `vX.Y.Z` tag triggers
-`.github/workflows/docker-publish.yml`, which builds and pushes a
-multi-arch image to Docker Hub tagged `latest`, `X.Y.Z`, `X.Y`, and `X`,
-and syncs `DOCKERHUB.md` to the Docker Hub repository description.
+Images are built only on demand. After merging to `main` and updating
+`CHANGELOG.md`, run the **Build image** workflow from the Actions tab
+(*Build image* → *Run workflow*), optionally entering a version such as
+`1.2.0`. It builds `linux/amd64` and pushes `ghcr.io/upmcplanetracker/paperless-paddle-ocr` tagged `latest`,
+`sha-<short>` and, if given, the version. Tag the commit to match:
 
 ```bash
-# after merging to main and updating CHANGELOG.md
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
-
-## Reporting bugs / requesting features
-
-Please use the GitHub issue templates — they ask for the environment
-variables you're using (redact your token!) and paperless-ngx version,
-which is almost always needed to diagnose OCR worker issues.
-
-## Code of Conduct
-
-This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). Be
-kind.

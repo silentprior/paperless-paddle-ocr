@@ -1,10 +1,11 @@
 # paperless-paddle-ocr
 
-[![CI](https://github.com/silentprior/paperless-paddle-ocr/actions/workflows/ci.yml/badge.svg)](https://github.com/silentprior/paperless-paddle-ocr/actions/workflows/ci.yml)
-[![Docker Image](https://github.com/silentprior/paperless-paddle-ocr/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/silentprior/paperless-paddle-ocr/actions/workflows/docker-publish.yml)
-[![Docker Pulls](https://img.shields.io/docker/pulls/silentprior/paperless-paddle-ocr)](https://hub.docker.com/r/silentprior/paperless-paddle-ocr)
-[![Docker Image Size](https://img.shields.io/docker/image-size/silentprior/paperless-paddle-ocr/latest)](https://hub.docker.com/r/silentprior/paperless-paddle-ocr)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+> Fork of [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr)
+> with a hashed dependency lockfile, Python 3.13, HTTP timeouts, OCR progress
+> logging and a liveness-aware health check. Images are published to
+> `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64). See [CHANGELOG.md](CHANGELOG.md).
 
 A small, CPU-friendly sidecar worker that OCRs [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx)
 documents using **[PaddleOCR PP-OCRv6](https://github.com/PaddlePaddle/PaddleOCR)** and writes the extracted
@@ -25,15 +26,18 @@ handwriting-adjacent text, or non-Latin scripts.
 - **Fully configurable via environment variables** — no code changes needed
   for day-to-day tuning (language, model tier, DPI, engine, thread count...)
 - **Daemon or one-shot** run modes, dry-run mode for safe testing
-- **Runs as non-root**, ships a Docker `HEALTHCHECK`, multi-arch image
-  (`linux/amd64`, `linux/arm64`)
+- **Progress logging** for long PDFs: pages done, elapsed and ETA at
+  configurable percentage milestones
+- **Runs as non-root**, ships a `HEALTHCHECK` that fails if a run stops
+  making progress, `linux/amd64` image on GHCR
+- **Reproducible builds**: the image installs a hashed lockfile
 
 ## Quickstart
 
 ### 1. Docker Compose (recommended)
 
 ```bash
-git clone https://github.com/silentprior/paperless-paddle-ocr.git
+git clone https://github.com/upmcplanetracker/paperless-paddle-ocr.git
 cd paperless-paddle-ocr
 cp .env.example .env
 # edit .env and set PAPERLESS_API_TOKEN
@@ -54,7 +58,7 @@ docker run -d \
   -e PAPERLESS_OUTPUT_TAG="ocr_done" \
   -v paddle-ocr-cache:/app/.paddle_cache \
   -p 8081:8080 \
-  silentprior/paperless-paddle-ocr:latest
+  ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
 ```
 
 Then in paperless-ngx, tag any document you want OCR'd with your
@@ -99,6 +103,8 @@ Most commonly changed:
 | `OCR_TIER` | `small` | Model tier: `tiny` \| `small` \| `medium` |
 | `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
+| `OCR_PROGRESS_PERCENT` | `25` | Log progress every N% of a multi-page PDF; `0` disables |
+| `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress this long; `0` disables |
 
 ## Building the image locally
 
@@ -106,10 +112,20 @@ Most commonly changed:
 docker build -t paperless-paddle-ocr:dev .
 ```
 
-Multi-arch build (what CI does on release):
+Published images are built by the manually triggered **Build image**
+workflow (Actions tab → *Build image* → *Run workflow*). It pushes
+`ghcr.io/upmcplanetracker/paperless-paddle-ocr` tagged `latest`, `sha-<short>`, and an optional version you enter.
+
+## Dependencies
+
+`requirements.in` lists the direct runtime dependencies with loose ranges.
+`requirements.txt` is a hashed lockfile generated from it, and is what the
+image installs (`pip install --require-hashes`). To change or upgrade
+dependencies, edit `requirements.in` and regenerate the lock under Python
+3.13 on linux x86_64:
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t paperless-paddle-ocr:dev .
+make lock
 ```
 
 ## Development
@@ -119,6 +135,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 
 ruff check .          # lint
+ruff format --check . # formatting
 mypy ocr_worker.py    # type check
 pytest                # unit tests (heavy OCR deps are stubbed, see tests/conftest.py)
 ```
@@ -129,12 +146,13 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full workflow, and
 ## Status / limitations
 
 - CPU-only by design; no GPU support is wired up
+- `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels
+  on PyPI after 3.2.2
 - Tested against paperless-ngx's documents/tags API; large paperless
   instances with thousands of matching documents per run haven't been
   load-tested
 - OCR quality depends heavily on scan quality and the chosen `OCR_TIER`/`OCR_DPI`
 
-Bug reports and PRs welcome — see [Contributing](#development).
 
 ## License
 
