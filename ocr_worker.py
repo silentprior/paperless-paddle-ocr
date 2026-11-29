@@ -20,6 +20,10 @@ Paperless connection
 PAPERLESS_BASE_URL        Base URL of the paperless-ngx instance (required)
 PAPERLESS_API_TOKEN       API token (required)
 PAPERLESS_VERIFY_SSL      Verify TLS certs ("true"/"false", default: true)
+PAPERLESS_HTTP_TIMEOUT    Read timeout in seconds for every paperless API
+                           call (default: 300). Connect timeout is fixed at
+                           10s. Stops a stalled paperless from hanging the
+                           worker forever.
 
 Tagging / workflow
 -------------------
@@ -114,6 +118,7 @@ class Config:
     PAPERLESS_BASE_URL = os.environ.get("PAPERLESS_BASE_URL", "").rstrip("/")
     PAPERLESS_API_TOKEN = os.environ.get("PAPERLESS_API_TOKEN", "")
     PAPERLESS_VERIFY_SSL = _env_bool("PAPERLESS_VERIFY_SSL", True)
+    PAPERLESS_HTTP_TIMEOUT = float(os.environ.get("PAPERLESS_HTTP_TIMEOUT", "300"))
 
     # Tagging / workflow
     PAPERLESS_INPUT_TAG = os.environ.get("PAPERLESS_INPUT_TAG", "") or None
@@ -179,7 +184,27 @@ OCR_MIME_TYPES = {
     "image/webp",
 }
 
-SESSION = requests.Session()
+HTTP_CONNECT_TIMEOUT = 10.0
+
+
+class TimeoutSession(requests.Session):
+    """A requests.Session that applies a default timeout to every request.
+
+    requests has no session-wide timeout setting, so any call made without
+    an explicit ``timeout=`` can block forever on a stalled server. Callers
+    can still pass their own ``timeout=`` to override the default.
+    """
+
+    def __init__(self, timeout: float | tuple[float, float]) -> None:
+        super().__init__()
+        self.default_timeout = timeout
+
+    def request(self, method, url, *args, **kwargs):
+        kwargs.setdefault("timeout", self.default_timeout)
+        return super().request(method, url, *args, **kwargs)
+
+
+SESSION = TimeoutSession((HTTP_CONNECT_TIMEOUT, Config.PAPERLESS_HTTP_TIMEOUT))
 SESSION.verify = Config.PAPERLESS_VERIFY_SSL
 SESSION.headers.update(
     {
@@ -473,7 +498,10 @@ def process_document(doc: dict) -> None:
                     logger.error("[DOC:%s] Failed to remove input tag: %s", doc_id, exc)
         return
 
-    checksum = doc.get("checksum") or hashlib.sha256(file_content).hexdigest()
+    # Key for the OCR result cache. The document list is fetched with
+    # fields=id,title,tags, so paperless never supplies a checksum here;
+    # hash the downloaded bytes instead.
+    checksum = hashlib.sha256(file_content).hexdigest()
     current_tags = get_tag_ids_from_doc(doc)
 
     # Claim the document with a temporary processing tag *before* running OCR, not after. OCR on a large
@@ -550,7 +578,8 @@ def process_document(doc: dict) -> None:
     error_tag_id = get_or_create_tag_id(Config.PAPERLESS_ERROR_TAG)
 
     final_tags = set(current_tags)
-    final_tags.discard(error_tag_id) if error_tag_id else None
+    if error_tag_id:
+        final_tags.discard(error_tag_id)
     if processing_tag_id:
         final_tags.discard(processing_tag_id)
     if input_tag_id:
