@@ -7,6 +7,14 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `OCR_DOC_ORIENTATION` and `OCR_DOC_UNWARPING` (both default `true`,
+  matching PaddleOCR's previous implicit behaviour) toggle PaddleOCR's
+  page-rotation classifier and UVDoc page unwarping. Disabling either skips
+  loading its model; disabling unwarping noticeably speeds up flat scans.
+
+## [1.2.0] - 2026-11-29
+
 Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
 `ghcr.io/upmcplanetracker/paperless-paddle-ocr`.
 
