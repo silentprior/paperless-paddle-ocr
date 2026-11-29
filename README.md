@@ -65,6 +65,88 @@ Then in paperless-ngx, tag any document you want OCR'd with your
 `PAPERLESS_INPUT_TAG` (default: `to_ocr`). The worker polls on the interval
 you configure and writes extracted text back into the document's content.
 
+### 3. Optional: start OCR instantly with a paperless webhook
+
+By default the worker polls every `PAPERLESS_INTERVAL_SECONDS` (1 hour), so
+a newly tagged document can wait up to an hour. If you'd rather it start
+right away, switch on the webhook trigger and have a paperless-ngx Workflow
+call it whenever a document gets your input tag. Polling stays on as a
+fallback, so nothing is missed if the worker was down when the webhook
+fired.
+
+**Worker side.** Add to the worker's environment:
+
+```bash
+PAPERLESS_TRIGGER_MODE=webhook
+PAPERLESS_WEBHOOK_TOKEN=<long random string>   # optional, recommended; e.g. openssl rand -hex 32
+# PAPERLESS_INTERVAL_SECONDS=3600              # fallback poll; 0 = webhook only
+# PAPERLESS_WEBHOOK_COOLDOWN_SECONDS=60        # min gap after a run before a webhook-triggered run
+```
+
+The worker then accepts `POST /trigger` on `PAPERLESS_HEALTH_PORT` (8080
+inside the container). paperless-ngx must be able to reach that port. The
+simplest way is to put both containers on the same Docker/Podman network
+and use the worker's container name as the hostname. No host port mapping
+is needed for this.
+
+**Paperless side.** In paperless-ngx go to *Workflows → Create*:
+
+1. **Triggers**: add a **Document Updated** trigger with *Has these tag(s)*
+   set to your `PAPERLESS_INPUT_TAG` (e.g. `to_ocr`). This fires when you
+   tag an existing document. If documents can get the tag during
+   consumption (a mail rule or another workflow), add a second **Document
+   Added** trigger with the same tag filter.
+2. **Actions**: add a **Webhook** action and fill it in like this:
+
+   | Field | Value |
+   |---|---|
+   | Webhook url | `http://<worker-container-name>:8080/trigger` (e.g. `http://paperless-paddle-ocr:8080/trigger`) |
+   | Use parameters for webhook body | Off |
+   | Send webhook payload as JSON | Off (either works; the body is ignored) |
+   | Webhook body | Leave empty |
+   | Webhook params | Leave empty |
+   | Webhook headers | `Authorization` = `Bearer <your PAPERLESS_WEBHOOK_TOKEN>` (only if you set a token; `X-Webhook-Token` = `<token>` also works) |
+   | Include document | **Off**. The worker downloads the file itself, and bodies over 1 MiB are rejected with 413 |
+
+That's all the webhook needs. The worker doesn't read anything from the
+payload: a webhook only means "poll now", and the worker then finds the
+work using the same tag query as a timed poll. This makes it safe for the
+webhook to fire more often than necessary. For example, the worker adding
+its own processing tag counts as an update and fires the workflow again.
+That extra poll just finds the document already claimed and skips it.
+Webhooks that arrive while a run is in progress are merged into one
+re-poll after that run finishes.
+
+A webhook-triggered run starts no sooner than
+`PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` (default 60) after the previous run
+ended. This matters because the worker's own tag edits also fire the
+workflow. Without the cooldown, a document whose final update keeps
+failing (for example the paperless upload-size limit in
+[Troubleshooting](docs/CONFIGURATION.md#troubleshooting)) would have its
+processing tag removed, which re-triggers the workflow and starts the
+next retry immediately, in an endless loop. Stale-claim recovery is
+unaffected: it still runs at the start of every run, timed or webhook,
+because runs never overlap.
+
+To test it from the paperless container (or any host on the same network):
+
+```bash
+curl -i -X POST -H "Authorization: Bearer <token>" http://<worker-container-name>:8080/trigger
+# HTTP/1.0 202 Accepted ... queued
+```
+
+The worker logs `Run requested via webhook from <ip>` and starts a run.
+Responses:
+
+- `202`: queued.
+- `401`: token missing or wrong.
+- `404`: `PAPERLESS_TRIGGER_MODE` is not `webhook`.
+- `413`: body too large; turn off *Include document*.
+
+If paperless logs that it refused to send the webhook to an internal
+address or port, check the webhook URL restrictions in the paperless-ngx
+configuration docs.
+
 ## How it works
 
 1. Release stale claims: any document still carrying both
@@ -86,7 +168,8 @@ you configure and writes extracted text back into the document's content.
   processed/output tag. On OCR failure, remove the processing tag and apply the error tag; on
   final-update failure, make a best-effort attempt to remove the processing tag.
 8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
-   (oneshot mode)
+   (oneshot mode). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
+   ends the sleep early (see [webhook trigger](#3-optional-start-ocr-instantly-with-a-paperless-webhook))
 
 ## Configuration
 
@@ -115,6 +198,10 @@ Most commonly changed:
 | `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc); `false` is faster for flat scans |
 | `OCR_PROGRESS_PERCENT` | `25` | Log progress every N% of a multi-page PDF; `0` disables |
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress this long; `0` disables |
+| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polls; in webhook mode the fallback poll (`0` = webhook only) |
+| `PAPERLESS_TRIGGER_MODE` | `poll` | `poll` (timer only) or `webhook` (`POST /trigger` starts a run immediately) |
+| `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret required on `POST /trigger` (`Authorization: Bearer …` or `X-Webhook-Token`) |
+| `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum gap between a run ending and a webhook-triggered run; `0` disables |
 
 ## Building the image locally
 
