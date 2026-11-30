@@ -37,9 +37,10 @@ services:
       PAPERLESS_HEALTH_STALE_SECONDS: "1800"    # 503 if a run stalls this long; 0 disables
 
       # --- OCR engine (PP-OCRv6) ------------------------------------------
-      OCR_LANG: "en"
+      OCR_LANG: "en"             # non-Latin scripts (ar, ru, hi...) use PP-OCRv5 models
       OCR_DPI: "200"
-      OCR_TIER: "small"          # tiny | small | medium
+      OCR_TIER: "small"          # tiny | small | medium (PP-OCRv6 only)
+      # OCR_REC_MODEL: "arabic_PP-OCRv5_mobile_rec"  # explicit model override
       OCR_ENGINE: "paddle"       # paddle | onnxruntime | openvino
       OCR_ENABLE_MKLDNN: "false"
       OCR_THREADS: "4"
