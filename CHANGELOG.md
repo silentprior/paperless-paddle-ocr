@@ -8,6 +8,16 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Per-document OCR model selection by tag. `OCR_TAG_MODELS` maps paperless
+  tags to models (`ppocr_ar=ar, ppocr_hi=devanagari_PP-OCRv5_mobile_rec`,
+  values are a language code, a `*_rec` model, or `rec:det`). A document
+  queued by the input tag that also carries a model tag is OCR'd with that
+  model; everything else uses the default. The input tag still drives the
+  queue, the webhook trigger and stale-claim recovery. Model tags are kept
+  after OCR, created in paperless at startup, and every mapped model is
+  loaded at startup so a bad name fails fast. Model tags that pick
+  different models put the document in the error state instead of
+  guessing. Cached OCR text is now keyed by model as well as file checksum.
 - Optional webhook trigger. `PAPERLESS_TRIGGER_MODE=webhook` (default
   stays `poll`) serves `POST /trigger` on `PAPERLESS_HEALTH_PORT` so a
   paperless-ngx Workflow Webhook action can start a run immediately when a

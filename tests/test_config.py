@@ -50,7 +50,7 @@ def test_doc_preprocessing_defaults_on():
 
 
 def _build_engine_kwargs(monkeypatch, orientation: bool, unwarping: bool) -> dict:
-    monkeypatch.setattr(ocr_worker, "_OCR_ENGINE", None)
+    monkeypatch.setattr(ocr_worker, "_OCR_ENGINES", {})
     monkeypatch.setattr(ocr_worker.Config, "OCR_DOC_ORIENTATION", orientation)
     monkeypatch.setattr(ocr_worker.Config, "OCR_DOC_UNWARPING", unwarping)
     # conftest's fake PaddleOCR records the kwargs it was built with.

@@ -95,7 +95,9 @@ is needed for this.
    set to your `PAPERLESS_INPUT_TAG` (e.g. `to_ocr`). This fires when you
    tag an existing document. If documents can get the tag during
    consumption (a mail rule or another workflow), add a second **Document
-   Added** trigger with the same tag filter.
+   Added** trigger with the same tag filter. Model tags from
+   `OCR_TAG_MODELS` don't need their own trigger: they ride along with the
+   input tag.
 2. **Actions**: add a **Webhook** action and fill it in like this:
 
    | Field | Value |
@@ -162,7 +164,8 @@ configuration docs.
 4. Download each matching document
 5. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
    the image directly
-6. Run PaddleOCR PP-OCRv6 over each page/image
+6. Run PaddleOCR over each page/image with the default model, or with the
+   model picked by the document's `OCR_TAG_MODELS` tag if it has one
 7. `PATCH` the document's `content` field in paperless-ngx with the
   extracted text, remove the processing tag and the input tag, and apply the
   processed/output tag. On OCR failure, remove the processing tag and apply the error tag; on
@@ -191,6 +194,7 @@ Most commonly changed:
 | `OCR_LANG` | `en` | PaddleOCR language code; non-Latin scripts (e.g. `ar`, `ru`, `hi`) use PaddleOCR's PP-OCRv5 script models, see [docs](docs/CONFIGURATION.md#languages-and-models) |
 | `OCR_TIER` | `small` | PP-OCRv6 model tier: `tiny` \| `small` \| `medium` |
 | `OCR_REC_MODEL` | *(unset)* | Explicit recognition model, e.g. `arabic_PP-OCRv5_mobile_rec` (optional `OCR_DET_MODEL`) |
+| `OCR_TAG_MODELS` | *(unset)* | Per-document model by tag, e.g. `ppocr_ar=ar, ppocr_ru=ru`: a document tagged `to_ocr` + `ppocr_ar` uses the Arabic model. See [docs](docs/CONFIGURATION.md#choosing-a-model-per-document) |
 | `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
 | `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | Re-queue documents left with the processing tag by an interrupted worker (single worker only) |
