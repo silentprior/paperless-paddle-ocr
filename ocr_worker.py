@@ -1224,7 +1224,7 @@ def process_document(doc: dict) -> None:
         return
 
     try:
-        body = {"content": extracted_text, "tags": sorted(final_tags)}
+        body: dict[str, str | list[int]] = {"content": extracted_text, "tags": sorted(final_tags)}
         payload = json.dumps(body).encode("utf-8")
         logger.info("[DOC:%s] Updating content (%d bytes)", doc_id, len(payload))
         patch_resp = SESSION.patch(
