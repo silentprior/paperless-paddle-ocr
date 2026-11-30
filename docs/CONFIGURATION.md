@@ -51,6 +51,7 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `OCR_TIER` | `small` | PP-OCRv6 model tier: `tiny` (fastest) \| `small` (balanced, default) \| `medium` (most accurate, slowest). Ignored for languages that use a PP-OCRv5 model |
 | `OCR_REC_MODEL` | *(unset)* | Explicit PaddleOCR recognition model name, e.g. `arabic_PP-OCRv5_mobile_rec`. Overrides the `OCR_LANG`/`OCR_TIER` choice |
 | `OCR_DET_MODEL` | *(unset)* | Explicit detection model name. Only valid with `OCR_REC_MODEL`; defaults to `PP-OCRv6_<tier>_det` for a PP-OCRv6 rec model, else `PP-OCRv5_server_det` |
+| `OCR_TAG_MODELS` | *(unset)* | Per-document model choice by paperless tag, e.g. `ppocr_ar=ar, ppocr_ru=ru`. See [Choosing a model per document](#choosing-a-model-per-document) |
 | `OCR_ENGINE` | `paddle` | Inference backend: `paddle` \| `onnxruntime` \| `openvino`. `openvino` is notably faster on Intel CPUs but requires the `openvino` package (see `requirements.txt`) |
 | `OCR_ENABLE_MKLDNN` | `false` | Enable the oneDNN CPU backend. Off by default — it can crash on some CPU/model combinations |
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference |
@@ -87,8 +88,51 @@ directly, e.g. a script model for a language code PaddleOCR maps differently,
 or `PP-OCRv6_medium_rec` with a smaller detection tier. When the model
 choice isn't the default PP-OCRv6 one, the engine is built at startup, so a
 bad model name or unknown language exits right away instead of failing every
-document. Each container handles one model. For documents in two non-Latin
-scripts, run a second worker with its own tags and model.
+document. To use different models for different documents, see below.
+
+### Choosing a model per document
+
+The settings above pick the **default** model. `OCR_TAG_MODELS` lets whoever
+tags a document pick a different one for just that document, with a second
+"model tag" next to the usual input tag:
+
+```yaml
+PAPERLESS_INPUT_TAG: "to_ocr"
+OCR_TAG_MODELS: "ppocr_ar=ar, ppocr_ru=ru, ppocr_hi=devanagari_PP-OCRv5_mobile_rec"
+```
+
+| Tags on the document | Model |
+|---|---|
+| `to_ocr` | The default (`OCR_LANG` / `OCR_TIER` / `OCR_REC_MODEL`) |
+| `to_ocr` + `ppocr_ar` | `arabic_PP-OCRv5_mobile_rec` + `PP-OCRv5_server_det` (also reads English) |
+| `to_ocr` + `ppocr_ru` | `eslav_PP-OCRv5_mobile_rec` + `PP-OCRv5_server_det` |
+| `ppocr_ar` alone | Nothing — the input tag is still what queues a document |
+
+- **The input tag still queues the document.** Model tags only choose the
+  model, so the queue, the [webhook trigger](../README.md#3-optional-start-ocr-instantly-with-a-paperless-webhook)
+  workflow and stale-claim recovery all stay keyed on the one input tag.
+  (paperless workflow triggers match exact tag names, so this is also what
+  keeps the workflow to a single trigger.)
+- **Values** are comma-separated `tag=value` pairs. `value` is one of:
+  - a PaddleOCR language code (`ar`, `ru`, `en`, `ja`, ...), resolved exactly
+    like `OCR_LANG` (PP-OCRv6 at `OCR_TIER` where it covers the language,
+    otherwise PaddleOCR's PP-OCRv5 model for the script);
+  - a recognition model name ending in `_rec`, paired with a detection
+    model the same way as `OCR_REC_MODEL`;
+  - `rec_model:det_model` to set both.
+- **Model tags are kept** on the document after OCR, as a record of its
+  language. Re-applying the input tag later re-OCRs it with the same model.
+- **Conflicts.** If a document carries model tags that pick *different*
+  models, it isn't OCR'd: the input tag is removed and the error tag (if
+  configured) is applied. Remove the extra model tag and re-apply the input
+  tag to retry. Two tags that resolve to the same model are fine.
+- **Startup.** Model tags are created in paperless if missing, so they show
+  up in the tag picker. Every mapped model is loaded at startup (a bad model
+  name exits immediately) and stays loaded; each costs a few hundred MB of
+  RAM. The startup log prints one `OCR TAG MODEL` line per tag, and each
+  document logs `Using <models> (tag <name>)` when a model tag applies.
+- Tag names are matched case-insensitively and must not be any tag the
+  worker manages itself (input, output, error, processing, processed).
 
 ## Logging
 

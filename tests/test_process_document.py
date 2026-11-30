@@ -259,8 +259,7 @@ def test_process_document_caches_text_and_clears_it_on_success(monkeypatch, tmp_
     doc = {"id": 999, "title": "Cached Doc", "tags": []}
     ocr_worker.process_document(doc)
 
-    cache_path = tmp_path / f"999-{_FAKE_PDF_SHA256}.txt"
-    assert not cache_path.exists()
+    assert not list(tmp_path.iterdir())
 
 
 def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, tmp_path):
@@ -295,7 +294,8 @@ def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, 
     doc = {"id": 999, "title": "Cached Doc", "tags": []}
     ocr_worker.process_document(doc)
 
-    cache_path = tmp_path / f"999-{_FAKE_PDF_SHA256}.txt"
+    cache_key = ocr_worker._result_cache_key(_FAKE_PDF_SHA256, ocr_worker.resolve_ocr_model_kwargs())
+    cache_path = ocr_worker._result_cache_path(999, cache_key)
     assert cache_path.read_text(encoding="utf-8") == "hello world"
 
     # A second run should reuse the cached text instead of re-running OCR.

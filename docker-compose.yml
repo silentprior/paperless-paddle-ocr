@@ -41,6 +41,8 @@ services:
       OCR_DPI: "200"
       OCR_TIER: "small"          # tiny | small | medium (PP-OCRv6 only)
       # OCR_REC_MODEL: "arabic_PP-OCRv5_mobile_rec"  # explicit model override
+      # Per-document model: a doc tagged to_ocr + ppocr_ar uses the Arabic model.
+      # OCR_TAG_MODELS: "ppocr_ar=ar, ppocr_ru=ru"
       OCR_ENGINE: "paddle"       # paddle | onnxruntime | openvino
       OCR_ENABLE_MKLDNN: "false"
       OCR_THREADS: "4"

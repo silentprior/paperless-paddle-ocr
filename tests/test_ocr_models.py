@@ -21,7 +21,8 @@ def ocr_config(monkeypatch):
     monkeypatch.setattr(ocr_worker.Config, "OCR_TIER", "small")
     monkeypatch.setattr(ocr_worker.Config, "OCR_REC_MODEL", None)
     monkeypatch.setattr(ocr_worker.Config, "OCR_DET_MODEL", None)
-    monkeypatch.setattr(ocr_worker, "_OCR_ENGINE", None)
+    monkeypatch.setattr(ocr_worker.Config, "OCR_TAG_MODELS", "")
+    monkeypatch.setattr(ocr_worker, "_OCR_ENGINES", {})
 
     def _set(**values):
         for name, value in values.items():
@@ -118,7 +119,7 @@ def test_validate_rejects_det_model_without_rec_model(ocr_config):
 
 
 def test_preload_skipped_for_default_models(ocr_config, monkeypatch):
-    def _boom():
+    def _boom(*_args):
         raise AssertionError("engine should not be built eagerly")
 
     monkeypatch.setattr(ocr_worker, "get_ocr_engine", _boom)
@@ -128,7 +129,7 @@ def test_preload_skipped_for_default_models(ocr_config, monkeypatch):
 def test_preload_exits_on_bad_custom_model(ocr_config, monkeypatch):
     ocr_config(OCR_REC_MODEL="nope_rec")
 
-    def _bad():
+    def _bad(*_args):
         raise ValueError("unknown model")
 
     monkeypatch.setattr(ocr_worker, "get_ocr_engine", _bad)

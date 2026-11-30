@@ -96,7 +96,17 @@ OCR_REC_MODEL       Optional explicit recognition model name, e.g.
 OCR_DET_MODEL       Optional explicit detection model name; only valid with
                      OCR_REC_MODEL (default: PP-OCRv6_<tier>_det for a v6
                      rec model, else PP-OCRv5_server_det)
-OCR_DPI            PDF render DPI — higher = better quality, slower
+OCR_TAG_MODELS      Optional per-document model choice by paperless tag:
+                     comma-separated "tag=value" pairs, e.g.
+                     "ppocr_ar=ar, ppocr_hi=devanagari_PP-OCRv5_mobile_rec".
+                     A document queued by PAPERLESS_INPUT_TAG that also
+                     carries one of these tags is OCR'd with that model
+                     instead of the default above. value is a language code
+                     (resolved like OCR_LANG), a recognition model name
+                     ending in "_rec", or "rec_model:det_model". Model tags
+                     are kept on the document after OCR. Two model tags
+                     that resolve to different models are an error.
+OCR_DPI           PDF render DPI — higher = better quality, slower
                      (default: 200)
 OCR_TIER            Model tier: tiny | small | medium (default: small)
 OCR_ENGINE          Inference backend: paddle | onnxruntime | openvino
@@ -211,6 +221,7 @@ class Config:
     OCR_TIER = os.environ.get("OCR_TIER", "small").lower()
     OCR_REC_MODEL = os.environ.get("OCR_REC_MODEL", "").strip() or None
     OCR_DET_MODEL = os.environ.get("OCR_DET_MODEL", "").strip() or None
+    OCR_TAG_MODELS = os.environ.get("OCR_TAG_MODELS", "").strip()
     OCR_ENGINE = os.environ.get("OCR_ENGINE", "paddle").lower()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = int(os.environ.get("OCR_THREADS", "4"))
@@ -421,47 +432,132 @@ class ProgressTracker:
 # ---------------------------------------------------------------------------
 # PaddleOCR engine (lazy singleton)
 # ---------------------------------------------------------------------------
-_OCR_ENGINE: PaddleOCR | None = None
+# Resolved PaddleOCR model-selection kwargs: either {"lang": ...} alone, or
+# both text_detection_model_name and text_recognition_model_name.
+ModelKwargs = dict[str, str]
+ModelKey = tuple[tuple[str, str], ...]
+
+# One engine per distinct model choice, built on first use (or at startup by
+# preload_custom_ocr_engine()) and kept for the life of the process.
+_OCR_ENGINES: dict[ModelKey, PaddleOCR] = {}
 
 
-def resolve_ocr_model_kwargs() -> dict[str, str]:
+class ModelTagConflictError(ValueError):
+    """A document carries OCR_TAG_MODELS tags that pick different models."""
+
+    def __init__(self, tags: list[str]) -> None:
+        super().__init__(f"model tags pick different models: {', '.join(tags)}")
+        self.tags = tags
+
+
+def _model_key(model_kwargs: ModelKwargs) -> ModelKey:
+    """Hashable identity of a model choice; equal choices share an engine."""
+    return tuple(sorted(model_kwargs.items()))
+
+
+def _resolve_model_kwargs(lang: str, rec: str | None, det: str | None) -> ModelKwargs:
     """Return the PaddleOCR() kwargs that choose the detection/recognition models.
 
     PaddleOCR ignores ``lang`` whenever an explicit model name is passed, so
     these are mutually exclusive: either both model names, or ``lang`` alone.
 
-    1. ``OCR_REC_MODEL`` set: use it, with ``OCR_DET_MODEL`` or a matching
-       default detection model.
-    2. ``OCR_LANG`` covered by PP-OCRv6: ``PP-OCRv6_<tier>_det/_rec``.
+    1. ``rec`` set: use it, with ``det`` or a matching default detection
+       model (``PP-OCRv6_<tier>_det`` for a v6 rec model, else
+       ``PP-OCRv5_server_det``).
+    2. ``lang`` covered by PP-OCRv6: ``PP-OCRv6_<tier>_det/_rec``.
     3. Any other language: pass ``lang`` and let PaddleOCR pick its PP-OCRv5
        model for that script (``OCR_TIER`` doesn't apply).
     """
     tier = Config.OCR_TIER
-    rec = Config.OCR_REC_MODEL
     if rec:
-        det = Config.OCR_DET_MODEL
         if not det:
             det = f"PP-OCRv6_{tier}_det" if rec.startswith("PP-OCRv6_") else PPOCRV5_DEFAULT_DET_MODEL
         return {"text_detection_model_name": det, "text_recognition_model_name": rec}
-    if Config.OCR_LANG in PPOCRV6_LANGS:
+    if lang in PPOCRV6_LANGS:
         return {
             "text_detection_model_name": f"PP-OCRv6_{tier}_det",
             "text_recognition_model_name": f"PP-OCRv6_{tier}_rec",
         }
-    return {"lang": Config.OCR_LANG}
+    return {"lang": lang}
+
+
+def resolve_ocr_model_kwargs() -> ModelKwargs:
+    """Default model choice, from OCR_LANG / OCR_TIER / OCR_REC_MODEL / OCR_DET_MODEL."""
+    return _resolve_model_kwargs(Config.OCR_LANG, Config.OCR_REC_MODEL, Config.OCR_DET_MODEL)
+
+
+def parse_model_value(value: str) -> ModelKwargs:
+    """Resolve one OCR_TAG_MODELS value to model kwargs.
+
+    ``rec_model:det_model`` sets both models; a value ending in ``_rec`` is a
+    recognition model with the default detection pairing; anything else is
+    a PaddleOCR language code, resolved exactly like OCR_LANG. Raises
+    ValueError for an empty value or a half-empty ``rec:det`` pair.
+    """
+    value = value.strip()
+    if not value:
+        raise ValueError("model value is empty")
+    if ":" in value:
+        rec, _, det = (part.strip() for part in value.partition(":"))
+        if not rec or not det:
+            raise ValueError(f"{value!r} must look like 'rec_model:det_model'")
+        return _resolve_model_kwargs(Config.OCR_LANG, rec, det)
+    if value.endswith("_rec"):
+        return _resolve_model_kwargs(Config.OCR_LANG, value, None)
+    return _resolve_model_kwargs(_normalize_ocr_lang(value), None, None)
+
+
+def parse_tag_models(raw: str) -> dict[str, ModelKwargs]:
+    """Parse OCR_TAG_MODELS ("tag=value, tag=value") into {tag name: model kwargs}.
+
+    Tag names keep their spelling (it's used if the tag has to be created in
+    paperless) but must be unique case-insensitively, matching paperless'
+    ``name__iexact`` lookup. Raises ValueError describing the bad entry.
+    """
+    mapping: dict[str, ModelKwargs] = {}
+    seen: set[str] = set()
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        tag, sep, value = entry.partition("=")
+        tag = tag.strip()
+        if not sep or not tag or not value.strip():
+            raise ValueError(f"OCR_TAG_MODELS entry {entry!r} must look like 'tag=model'.")
+        if tag.lower() in seen:
+            raise ValueError(f"OCR_TAG_MODELS lists tag {tag!r} more than once.")
+        seen.add(tag.lower())
+        try:
+            mapping[tag] = parse_model_value(value)
+        except ValueError as exc:
+            raise ValueError(f"OCR_TAG_MODELS entry {entry!r}: {exc}.") from None
+    return mapping
+
+
+def get_tag_models() -> dict[str, ModelKwargs]:
+    """The configured tag -> model mapping (empty when OCR_TAG_MODELS is unset).
+
+    Re-parsed on each call (it's tiny); validate_ocr_model_config() has
+    already rejected anything that would raise here.
+    """
+    return parse_tag_models(Config.OCR_TAG_MODELS)
 
 
 def uses_default_ocr_models() -> bool:
-    """True when models come from the stock PP-OCRv6 path (case 2 above)."""
+    """True when the default model is the stock PP-OCRv6 one (case 2 above)."""
     return Config.OCR_REC_MODEL is None and Config.OCR_LANG in PPOCRV6_LANGS
 
 
-def describe_ocr_models() -> str:
-    """One-line, human-readable summary of the model choice for the startup log."""
-    model_kwargs = resolve_ocr_model_kwargs()
+def describe_model_kwargs(model_kwargs: ModelKwargs) -> str:
+    """One-line, human-readable summary of a model choice for logs."""
     if "lang" in model_kwargs:
         return f"PaddleOCR's PP-OCRv5 model for lang={model_kwargs['lang']} (OCR_TIER not used)"
     return f"{model_kwargs['text_detection_model_name']} + {model_kwargs['text_recognition_model_name']}"
+
+
+def describe_ocr_models() -> str:
+    """Summary of the default model choice for the startup log."""
+    return describe_model_kwargs(resolve_ocr_model_kwargs())
 
 
 def validate_ocr_model_config() -> str | None:
@@ -472,26 +568,70 @@ def validate_ocr_model_config() -> str | None:
         # A detection-only override makes PaddleOCR drop `lang` and fall back
         # to its default recognition model, which is never what was meant.
         return "OCR_DET_MODEL is only valid together with OCR_REC_MODEL."
+    try:
+        tag_models = get_tag_models()
+    except ValueError as exc:
+        return str(exc)
+    # A model tag doubling as a tag the worker adds/removes itself would be
+    # stripped or re-added mid-run and change which model later runs pick.
+    managed = {
+        name.lower(): var
+        for var, name in (
+            ("PAPERLESS_INPUT_TAG", Config.PAPERLESS_INPUT_TAG),
+            ("PAPERLESS_OUTPUT_TAG", Config.PAPERLESS_OUTPUT_TAG),
+            ("PAPERLESS_ERROR_TAG", Config.PAPERLESS_ERROR_TAG),
+            ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
+            ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
+        )
+        if name
+    }
+    for tag in tag_models:
+        if tag.lower() in managed:
+            return f"OCR_TAG_MODELS tag {tag!r} is also {managed[tag.lower()]}; use a separate tag."
     return None
 
 
-def get_ocr_engine() -> PaddleOCR:
-    """Build (once) and return the PaddleOCR engine configured from Config.
+def select_model_for_doc(tag_ids: list[int]) -> tuple[ModelKwargs | None, list[str]]:
+    """Pick the model for a document from its OCR_TAG_MODELS tags.
 
-    Model choice comes from ``resolve_ocr_model_kwargs()``.
+    Returns ``(model_kwargs, matched_tag_names)``; ``model_kwargs`` is None
+    when the document has no model tag, meaning the default model. Several
+    tags that resolve to the same model are fine; tags that resolve to
+    different models raise ModelTagConflictError rather than guessing.
     """
-    global _OCR_ENGINE
-    if _OCR_ENGINE is None:
+    tag_models = get_tag_models()
+    if not tag_models:
+        return None, []
+    doc_tags = set(tag_ids)
+    matched = [name for name in tag_models if get_or_create_tag_id(name) in doc_tags]
+    if not matched:
+        return None, []
+    if len({_model_key(tag_models[name]) for name in matched}) > 1:
+        raise ModelTagConflictError(matched)
+    return tag_models[matched[0]], matched
+
+
+def get_ocr_engine(model_kwargs: ModelKwargs | None = None) -> PaddleOCR:
+    """Return the PaddleOCR engine for ``model_kwargs`` (default model if None).
+
+    Each distinct model choice is built once and cached, so switching
+    between tagged languages doesn't reload models.
+    """
+    if model_kwargs is None:
+        model_kwargs = resolve_ocr_model_kwargs()
+    key = _model_key(model_kwargs)
+    engine = _OCR_ENGINES.get(key)
+    if engine is None:
         logger.info(
             "Initialising PaddleOCR (models=%s, engine=%s, threads=%s, doc_orientation=%s, doc_unwarping=%s)",
-            describe_ocr_models(),
+            describe_model_kwargs(model_kwargs),
             Config.OCR_ENGINE,
             Config.OCR_THREADS,
             Config.OCR_DOC_ORIENTATION,
             Config.OCR_DOC_UNWARPING,
         )
         kwargs = dict(
-            **resolve_ocr_model_kwargs(),
+            **model_kwargs,
             # Page-level preprocessing. When disabled, PaddleOCR skips loading
             # the PP-LCNet_x1_0_doc_ori / UVDoc models entirely.
             use_doc_orientation_classify=Config.OCR_DOC_ORIENTATION,
@@ -506,8 +646,9 @@ def get_ocr_engine() -> PaddleOCR:
         # "paddle" backend doesn't need (and may not accept) the kwarg.
         if Config.OCR_ENGINE != "paddle":
             kwargs["engine"] = Config.OCR_ENGINE
-        _OCR_ENGINE = PaddleOCR(**kwargs)
-    return _OCR_ENGINE
+        engine = PaddleOCR(**kwargs)
+        _OCR_ENGINES[key] = engine
+    return engine
 
 
 def ocr_image(ocr: PaddleOCR, image: Image.Image) -> tuple[str, float | None]:
@@ -550,14 +691,20 @@ def pdf_page_count(pdf_bytes: bytes) -> int:
         doc.close()
 
 
-def extract_text(file_content: bytes, mime_type: str, doc_id: int | None = None) -> str:
+def extract_text(
+    file_content: bytes,
+    mime_type: str,
+    doc_id: int | None = None,
+    model_kwargs: ModelKwargs | None = None,
+) -> str:
     """Extract text from a PDF or image using PaddleOCR.
 
-    ``doc_id`` is only used to prefix progress log lines for multi-page PDFs
+    ``model_kwargs`` picks the model (see ``select_model_for_doc``); None
+    means the default model. ``doc_id`` is only used to prefix progress log lines for multi-page PDFs
     (see ``ProgressTracker`` / ``OCR_PROGRESS_PERCENT``). Every finished page
     also beats the health heartbeat.
     """
-    ocr = get_ocr_engine()
+    ocr = get_ocr_engine(model_kwargs)
     parts: list[str] = []
 
     if mime_type == "application/pdf":
@@ -696,12 +843,23 @@ def apply_tag(doc_id: int, current_tags: list[int], tag_id: int | None) -> list[
     return current_tags
 
 
-def _result_cache_path(doc_id: int, checksum: str) -> Path:
-    return OCR_RESULTS_CACHE_DIR / f"{doc_id}-{checksum}.txt"
+def _result_cache_key(checksum: str, model_kwargs: ModelKwargs) -> str:
+    """Cache key for a document's OCR text: file checksum + model choice.
+
+    Including the model means re-tagging a document with a different
+    language after a failed update re-runs OCR instead of reusing text
+    produced by the other model.
+    """
+    model_hash = hashlib.sha256(repr(_model_key(model_kwargs)).encode()).hexdigest()[:8]
+    return f"{checksum}-{model_hash}"
 
 
-def _load_cached_text(doc_id: int, checksum: str) -> str | None:
-    cache_path = _result_cache_path(doc_id, checksum)
+def _result_cache_path(doc_id: int, cache_key: str) -> Path:
+    return OCR_RESULTS_CACHE_DIR / f"{doc_id}-{cache_key}.txt"
+
+
+def _load_cached_text(doc_id: int, cache_key: str) -> str | None:
+    cache_path = _result_cache_path(doc_id, cache_key)
     if not cache_path.is_file():
         return None
     try:
@@ -711,16 +869,16 @@ def _load_cached_text(doc_id: int, checksum: str) -> str | None:
         return None
 
 
-def _save_cached_text(doc_id: int, checksum: str, text: str) -> None:
-    cache_path = _result_cache_path(doc_id, checksum)
+def _save_cached_text(doc_id: int, cache_key: str, text: str) -> None:
+    cache_path = _result_cache_path(doc_id, cache_key)
     try:
         cache_path.write_text(text, encoding="utf-8")
     except OSError as exc:
         logger.warning("[DOC:%s] Failed to write cached OCR result %s: %s", doc_id, cache_path, exc)
 
 
-def _delete_cached_text(doc_id: int, checksum: str) -> None:
-    cache_path = _result_cache_path(doc_id, checksum)
+def _delete_cached_text(doc_id: int, cache_key: str) -> None:
+    cache_path = _result_cache_path(doc_id, cache_key)
     try:
         cache_path.unlink(missing_ok=True)
     except OSError as exc:
@@ -871,6 +1029,43 @@ def recover_stale_claims() -> None:
         HEARTBEAT.beat()
 
 
+def reject_model_tag_conflict(
+    doc_id: int, current_tags: list[int], input_tag_id: int | None, model_tags: list[str]
+) -> None:
+    """Take a document whose model tags disagree out of the queue without OCR.
+
+    Removes the input tag and applies the error tag (when configured), so
+    the person can keep one model tag and re-apply the input tag to retry.
+    Without an input tag ("process all" mode) the document stays queued and
+    is reported again on every run until a model tag is removed.
+    """
+    logger.error(
+        "[DOC:%s] Model tags %s pick different OCR models; not OCR'ing it. "
+        "Keep one model tag and re-apply the input tag to retry.",
+        doc_id,
+        ", ".join(model_tags),
+    )
+    if Config.PAPERLESS_DRY_RUN:
+        return
+    new_tags = set(current_tags)
+    if input_tag_id:
+        new_tags.discard(input_tag_id)
+    error_tag_id = get_or_create_tag_id(Config.PAPERLESS_ERROR_TAG)
+    if error_tag_id:
+        new_tags.add(error_tag_id)
+    if new_tags == set(current_tags):
+        return
+    try:
+        resp = SESSION.patch(
+            f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/",
+            json={"tags": sorted(new_tags)},
+        )
+        resp.raise_for_status()
+        logger.info("[DOC:%s] Updated tags after model tag conflict -> %s", doc_id, sorted(new_tags))
+    except requests.RequestException as exc:
+        logger.error("[DOC:%s] Failed to update tags after model tag conflict: %s", doc_id, exc)
+
+
 def process_document(doc: dict) -> None:
     doc_id = doc.get("id")
     if not doc_id:
@@ -886,6 +1081,17 @@ def process_document(doc: dict) -> None:
     logger.info("[DOC:%s] Starting processing: %s", doc_id, title)
     HEARTBEAT.beat()
     input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
+
+    # Pick the model before downloading: a conflict is decided by tags alone.
+    try:
+        model_kwargs, model_tags = select_model_for_doc(get_tag_ids_from_doc(doc))
+    except ModelTagConflictError as exc:
+        reject_model_tag_conflict(doc_id, get_tag_ids_from_doc(doc), input_tag_id, exc.tags)
+        return
+    if model_kwargs is not None:
+        logger.info(
+            "[DOC:%s] Using %s (tag %s)", doc_id, describe_model_kwargs(model_kwargs), ", ".join(model_tags)
+        )
 
     download_url = f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/download/"
     try:
@@ -919,6 +1125,7 @@ def process_document(doc: dict) -> None:
     # fields=id,title,tags, so paperless never supplies a checksum here;
     # hash the downloaded bytes instead.
     checksum = hashlib.sha256(file_content).hexdigest()
+    cache_key = _result_cache_key(checksum, model_kwargs or resolve_ocr_model_kwargs())
     current_tags = get_tag_ids_from_doc(doc)
 
     # Claim the document with a temporary processing tag *before* running OCR, not after. OCR on a large
@@ -951,7 +1158,7 @@ def process_document(doc: dict) -> None:
                 )
                 return
 
-    cached_text = _load_cached_text(doc_id, checksum)
+    cached_text = _load_cached_text(doc_id, cache_key)
     if cached_text is not None:
         logger.info(
             "[DOC:%s] Reusing cached OCR result from a previous failed update (%d chars)",
@@ -961,8 +1168,8 @@ def process_document(doc: dict) -> None:
         extracted_text = cached_text
     else:
         try:
-            extracted_text = extract_text(file_content, mime_type, doc_id=doc_id)
-            _save_cached_text(doc_id, checksum, extracted_text)
+            extracted_text = extract_text(file_content, mime_type, doc_id=doc_id, model_kwargs=model_kwargs)
+            _save_cached_text(doc_id, cache_key, extracted_text)
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
             logger.error("[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=True)
             if not Config.PAPERLESS_DRY_RUN:
@@ -1017,7 +1224,7 @@ def process_document(doc: dict) -> None:
         return
 
     try:
-        body = {"content": extracted_text, "tags": sorted(final_tags)}
+        body: dict[str, str | list[int]] = {"content": extracted_text, "tags": sorted(final_tags)}
         payload = json.dumps(body).encode("utf-8")
         logger.info("[DOC:%s] Updating content (%d bytes)", doc_id, len(payload))
         patch_resp = SESSION.patch(
@@ -1026,7 +1233,7 @@ def process_document(doc: dict) -> None:
         )
         patch_resp.raise_for_status()
         logger.info("[DOC:%s] Updated (chars=%d, tags=%s)", doc_id, len(extracted_text), sorted(final_tags))
-        _delete_cached_text(doc_id, checksum)
+        _delete_cached_text(doc_id, cache_key)
         _clear_recovery_count(doc_id)
     except requests.RequestException as exc:
         err_resp = getattr(exc, "response", None)
@@ -1297,20 +1504,40 @@ def next_wait_timeout() -> float | None:
 
 
 def preload_custom_ocr_engine() -> None:
-    """Build the OCR engine at startup when the model choice isn't the default.
+    """Build non-default OCR engines at startup so bad model names fail fast.
 
-    The engine is normally built lazily on the first document. With a
-    non-PP-OCRv6 language or an explicit OCR_REC_MODEL, a typo in a model name
-    or an unknown language would make every document in the run fail and get
-    the error tag, so build it up front and exit instead.
+    The default engine is normally built lazily on the first document. With
+    a non-PP-OCRv6 language or an explicit OCR_REC_MODEL, a typo in a model
+    name or an unknown language would make every document in the run fail
+    and get the error tag, so build it up front and exit instead. Every
+    model named in OCR_TAG_MODELS is built here too, for the same reason;
+    engines are cached, so this also saves the load time on first use.
     """
-    if uses_default_ocr_models():
-        return
-    try:
-        get_ocr_engine()
-    except Exception as exc:  # noqa: BLE001 - any init failure is a config error here
-        logger.error("Couldn't initialise PaddleOCR with %s: %s", describe_ocr_models(), exc)
-        sys.exit(1)
+    to_build: list[tuple[str, ModelKwargs | None]] = []
+    if not uses_default_ocr_models():
+        to_build.append(("default model", None))
+    for tag, tag_kwargs in get_tag_models().items():
+        to_build.append((f"tag {tag!r}", tag_kwargs))
+    for source, model_kwargs in to_build:
+        try:
+            get_ocr_engine(model_kwargs)
+        except Exception as exc:  # noqa: BLE001 - any init failure is a config error here
+            described = (
+                describe_model_kwargs(model_kwargs) if model_kwargs is not None else describe_ocr_models()
+            )
+            logger.error("Couldn't initialise PaddleOCR with %s (%s): %s", described, source, exc)
+            sys.exit(1)
+
+
+def ensure_model_tags_exist() -> None:
+    """Create any missing OCR_TAG_MODELS tags in paperless.
+
+    Done at startup so the tags appear in paperless' tag picker before
+    anyone has to type them, and so a failure to resolve them shows up
+    once instead of on every document.
+    """
+    for tag in get_tag_models():
+        get_or_create_tag_id(tag)
 
 
 def main() -> None:
@@ -1354,6 +1581,12 @@ def main() -> None:
         logger.info("TRIGGER                : poll every %ds", Config.PAPERLESS_INTERVAL_SECONDS)
     logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
     logger.info("OCR MODELS             : %s", describe_ocr_models())
+    tag_models = get_tag_models()
+    if tag_models:
+        for tag, model_kwargs in tag_models.items():
+            logger.info("OCR TAG MODEL          : %s -> %s", tag, describe_model_kwargs(model_kwargs))
+    else:
+        logger.info("OCR TAG MODELS         : (none - every document uses the default model)")
     if not PPOCRV6_LANGS_FROM_PADDLEOCR:
         logger.warning(
             "Couldn't read PaddleOCR's PP-OCRv6 language list; only %s use PP-OCRv6, "
@@ -1373,6 +1606,7 @@ def main() -> None:
     acquire_singleton_lock()
     preload_custom_ocr_engine()
     wait_for_paperless()
+    ensure_model_tags_exist()
     start_health_server()
 
     while True:
