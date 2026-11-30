@@ -62,7 +62,11 @@ instance, not the default `pytest` run.
 ## Extending
 
 - **New OCR languages**: set `OCR_LANG` — PaddleOCR downloads the
-  corresponding model on first use into `OCR_CACHE_DIR`
+  corresponding model on first use into `OCR_CACHE_DIR`. Model choice lives
+  in `resolve_ocr_model_kwargs()`: PaddleOCR ignores `lang` whenever a model
+  name is passed, so it returns either both model names or `lang` alone
+  (PP-OCRv6 languages get tiered v6 models, others PaddleOCR's v5 script
+  model; `OCR_REC_MODEL` overrides both)
 - **New backends**: `OCR_ENGINE` is passed straight through to
   `PaddleOCR(engine=...)`; anything PaddleOCR itself supports should work
 - **Multiple paperless instances / configs**: run multiple containers with

@@ -31,6 +31,21 @@ and this project uses [Semantic Versioning](https://semver.org/).
   matching PaddleOCR's previous implicit behaviour) toggle PaddleOCR's
   page-rotation classifier and UVDoc page unwarping. Disabling either skips
   loading its model; disabling unwarping noticeably speeds up flat scans.
+- `OCR_REC_MODEL` / `OCR_DET_MODEL` pick PaddleOCR models explicitly
+  (e.g. `arabic_PP-OCRv5_mobile_rec`), overriding `OCR_LANG`/`OCR_TIER`.
+  The startup log now shows the resolved models on an `OCR MODELS` line.
+
+### Fixed
+- `OCR_LANG` was silently ignored: the worker always passed explicit
+  PP-OCRv6 model names, which makes PaddleOCR drop `lang`, so every
+  language was read with the Latin/CJK v6 model. Languages PP-OCRv6 covers
+  still use `PP-OCRv6_<tier>`; any other language (Arabic, Cyrillic,
+  Devanagari, Korean, Thai, Greek, Tamil, Telugu) now gets PaddleOCR's
+  PP-OCRv5 model for its script. `ja`/`zh`/`ko` are accepted as aliases for
+  PaddleOCR's `japan`/`ch`/`korean`.
+- Invalid `OCR_TIER` values now fail at startup. With a non-default model
+  choice the engine is built at startup too, so a bad model name or unknown
+  language exits instead of error-tagging every document in the run.
 
 ## [1.2.0] - 2026-11-29
 

@@ -84,8 +84,19 @@ PAPERLESS_HEALTH_STALE_SECONDS
 
 OCR engine (PaddleOCR PP-OCRv6)
 ---------------------------------
-OCR_LANG            Language code, e.g. en, ch, fr, de, ja (default: en)
-OCR_DPI             PDF render DPI — higher = better quality, slower
+OCR_LANG            PaddleOCR language code, e.g. en, ch, fr, de, japan, ru,
+                     ar, ur, hi (default: en; ja/zh/ko are accepted as
+                     aliases for japan/ch/korean). Languages the unified PP-OCRv6
+                     model covers (Chinese, English, Japanese, Latin-script)
+                     use PP-OCRv6 at OCR_TIER; any other language uses
+                     PaddleOCR's PP-OCRv5 model for that script.
+OCR_REC_MODEL       Optional explicit recognition model name, e.g.
+                     arabic_PP-OCRv5_mobile_rec. Overrides OCR_LANG/OCR_TIER
+                     model selection.
+OCR_DET_MODEL       Optional explicit detection model name; only valid with
+                     OCR_REC_MODEL (default: PP-OCRv6_<tier>_det for a v6
+                     rec model, else PP-OCRv5_server_det)
+OCR_DPI            PDF render DPI — higher = better quality, slower
                      (default: 200)
 OCR_TIER            Model tier: tiny | small | medium (default: small)
 OCR_ENGINE          Inference backend: paddle | onnxruntime | openvino
@@ -148,6 +159,17 @@ def _env_bool(name: str, default: bool) -> bool:
     return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
 
+# ISO-style codes people reach for (and that older docs here suggested) that
+# PaddleOCR spells differently. Unknown codes pass through unchanged.
+OCR_LANG_ALIASES = {"ja": "japan", "zh": "ch", "ko": "korean"}
+
+
+def _normalize_ocr_lang(value: str) -> str:
+    """Map common ISO-style language codes to PaddleOCR's codes."""
+    lang = value.strip()
+    return OCR_LANG_ALIASES.get(lang.lower(), lang)
+
+
 def _processed_tag_name() -> str:
     return os.environ.get("PAPERLESS_PROCESSED_TAG") or os.environ.get(
         "PAPERLESS_TRACKING_TAG", "paddle_processed"
@@ -184,9 +206,11 @@ class Config:
     PAPERLESS_WEBHOOK_COOLDOWN_SECONDS = int(os.environ.get("PAPERLESS_WEBHOOK_COOLDOWN_SECONDS", "60"))
 
     # OCR engine
-    OCR_LANG = os.environ.get("OCR_LANG", "en")
+    OCR_LANG = _normalize_ocr_lang(os.environ.get("OCR_LANG", "en"))
     OCR_DPI = int(os.environ.get("OCR_DPI", "200"))
     OCR_TIER = os.environ.get("OCR_TIER", "small").lower()
+    OCR_REC_MODEL = os.environ.get("OCR_REC_MODEL", "").strip() or None
+    OCR_DET_MODEL = os.environ.get("OCR_DET_MODEL", "").strip() or None
     OCR_ENGINE = os.environ.get("OCR_ENGINE", "paddle").lower()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = int(os.environ.get("OCR_THREADS", "4"))
@@ -219,6 +243,23 @@ RECOVERY_LEDGER_PATH = Config.OCR_CACHE_DIR / "recoveries.json"
 
 import pymupdf  # noqa: E402
 from paddleocr import PaddleOCR  # noqa: E402  (import order: after cache env vars are set)
+
+# Languages the unified PP-OCRv6 model covers (Chinese, English, Japanese and
+# the Latin-script group). PaddleOCR keeps this list in a private module; it's
+# pinned in requirements.txt, but fall back to the core set (and say so at
+# startup) if a future release moves it. The fallback only means Latin-script
+# languages other than English get PaddleOCR's v5 Latin model instead of v6.
+try:
+    from paddleocr._pipelines.ocr import _PPOCRV6_LANGS as PPOCRV6_LANGS  # noqa: E402
+except ImportError:
+    PPOCRV6_LANGS = frozenset({"ch", "chinese_cht", "en", "japan"})
+    PPOCRV6_LANGS_FROM_PADDLEOCR = False
+else:
+    PPOCRV6_LANGS_FROM_PADDLEOCR = True
+
+OCR_TIERS = ("tiny", "small", "medium")
+# Detection model PaddleOCR itself pairs with every PP-OCRv5 recognition model.
+PPOCRV5_DEFAULT_DET_MODEL = "PP-OCRv5_server_det"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -383,29 +424,79 @@ class ProgressTracker:
 _OCR_ENGINE: PaddleOCR | None = None
 
 
+def resolve_ocr_model_kwargs() -> dict[str, str]:
+    """Return the PaddleOCR() kwargs that choose the detection/recognition models.
+
+    PaddleOCR ignores ``lang`` whenever an explicit model name is passed, so
+    these are mutually exclusive: either both model names, or ``lang`` alone.
+
+    1. ``OCR_REC_MODEL`` set: use it, with ``OCR_DET_MODEL`` or a matching
+       default detection model.
+    2. ``OCR_LANG`` covered by PP-OCRv6: ``PP-OCRv6_<tier>_det/_rec``.
+    3. Any other language: pass ``lang`` and let PaddleOCR pick its PP-OCRv5
+       model for that script (``OCR_TIER`` doesn't apply).
+    """
+    tier = Config.OCR_TIER
+    rec = Config.OCR_REC_MODEL
+    if rec:
+        det = Config.OCR_DET_MODEL
+        if not det:
+            det = f"PP-OCRv6_{tier}_det" if rec.startswith("PP-OCRv6_") else PPOCRV5_DEFAULT_DET_MODEL
+        return {"text_detection_model_name": det, "text_recognition_model_name": rec}
+    if Config.OCR_LANG in PPOCRV6_LANGS:
+        return {
+            "text_detection_model_name": f"PP-OCRv6_{tier}_det",
+            "text_recognition_model_name": f"PP-OCRv6_{tier}_rec",
+        }
+    return {"lang": Config.OCR_LANG}
+
+
+def uses_default_ocr_models() -> bool:
+    """True when models come from the stock PP-OCRv6 path (case 2 above)."""
+    return Config.OCR_REC_MODEL is None and Config.OCR_LANG in PPOCRV6_LANGS
+
+
+def describe_ocr_models() -> str:
+    """One-line, human-readable summary of the model choice for the startup log."""
+    model_kwargs = resolve_ocr_model_kwargs()
+    if "lang" in model_kwargs:
+        return f"PaddleOCR's PP-OCRv5 model for lang={model_kwargs['lang']} (OCR_TIER not used)"
+    return f"{model_kwargs['text_detection_model_name']} + {model_kwargs['text_recognition_model_name']}"
+
+
+def validate_ocr_model_config() -> str | None:
+    """Return an error message if the OCR model settings can't work, else None."""
+    if Config.OCR_TIER not in OCR_TIERS:
+        return f"OCR_TIER must be one of {', '.join(OCR_TIERS)} (got {Config.OCR_TIER!r})."
+    if Config.OCR_DET_MODEL and not Config.OCR_REC_MODEL:
+        # A detection-only override makes PaddleOCR drop `lang` and fall back
+        # to its default recognition model, which is never what was meant.
+        return "OCR_DET_MODEL is only valid together with OCR_REC_MODEL."
+    return None
+
+
 def get_ocr_engine() -> PaddleOCR:
-    """Build (once) and return the PP-OCRv6 engine configured from Config."""
+    """Build (once) and return the PaddleOCR engine configured from Config.
+
+    Model choice comes from ``resolve_ocr_model_kwargs()``.
+    """
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
         logger.info(
-            "Initialising PaddleOCR PP-OCRv6 (lang=%s, tier=%s, engine=%s, threads=%s, "
-            "doc_orientation=%s, doc_unwarping=%s)",
-            Config.OCR_LANG,
-            Config.OCR_TIER,
+            "Initialising PaddleOCR (models=%s, engine=%s, threads=%s, doc_orientation=%s, doc_unwarping=%s)",
+            describe_ocr_models(),
             Config.OCR_ENGINE,
             Config.OCR_THREADS,
             Config.OCR_DOC_ORIENTATION,
             Config.OCR_DOC_UNWARPING,
         )
         kwargs = dict(
-            lang=Config.OCR_LANG,
+            **resolve_ocr_model_kwargs(),
             # Page-level preprocessing. When disabled, PaddleOCR skips loading
             # the PP-LCNet_x1_0_doc_ori / UVDoc models entirely.
             use_doc_orientation_classify=Config.OCR_DOC_ORIENTATION,
             use_doc_unwarping=Config.OCR_DOC_UNWARPING,
             use_textline_orientation=True,
-            text_detection_model_name=f"PP-OCRv6_{Config.OCR_TIER}_det",
-            text_recognition_model_name=f"PP-OCRv6_{Config.OCR_TIER}_rec",
             # oneDNN can hit unimplemented op conversions on some CPU/model
             # combinations, so it's opt-in rather than the default.
             enable_mkldnn=Config.OCR_ENABLE_MKLDNN,
@@ -460,7 +551,7 @@ def pdf_page_count(pdf_bytes: bytes) -> int:
 
 
 def extract_text(file_content: bytes, mime_type: str, doc_id: int | None = None) -> str:
-    """Extract text from a PDF or image using PaddleOCR PP-OCRv6.
+    """Extract text from a PDF or image using PaddleOCR.
 
     ``doc_id`` is only used to prefix progress log lines for multi-page PDFs
     (see ``ProgressTracker`` / ``OCR_PROGRESS_PERCENT``). Every finished page
@@ -1205,6 +1296,23 @@ def next_wait_timeout() -> float | None:
     return Config.PAPERLESS_INTERVAL_SECONDS or None
 
 
+def preload_custom_ocr_engine() -> None:
+    """Build the OCR engine at startup when the model choice isn't the default.
+
+    The engine is normally built lazily on the first document. With a
+    non-PP-OCRv6 language or an explicit OCR_REC_MODEL, a typo in a model name
+    or an unknown language would make every document in the run fail and get
+    the error tag, so build it up front and exit instead.
+    """
+    if uses_default_ocr_models():
+        return
+    try:
+        get_ocr_engine()
+    except Exception as exc:  # noqa: BLE001 - any init failure is a config error here
+        logger.error("Couldn't initialise PaddleOCR with %s: %s", describe_ocr_models(), exc)
+        sys.exit(1)
+
+
 def main() -> None:
     if not Config.PAPERLESS_BASE_URL:
         logger.error("PAPERLESS_BASE_URL is required.")
@@ -1215,6 +1323,10 @@ def main() -> None:
     trigger_error = validate_trigger_config()
     if trigger_error:
         logger.error(trigger_error)
+        sys.exit(1)
+    ocr_model_error = validate_ocr_model_config()
+    if ocr_model_error:
+        logger.error(ocr_model_error)
         sys.exit(1)
 
     logger.info("=== Configuration ===")
@@ -1241,6 +1353,13 @@ def main() -> None:
     else:
         logger.info("TRIGGER                : poll every %ds", Config.PAPERLESS_INTERVAL_SECONDS)
     logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
+    logger.info("OCR MODELS             : %s", describe_ocr_models())
+    if not PPOCRV6_LANGS_FROM_PADDLEOCR:
+        logger.warning(
+            "Couldn't read PaddleOCR's PP-OCRv6 language list; only %s use PP-OCRv6, "
+            "other languages use PaddleOCR's PP-OCRv5 models.",
+            ", ".join(sorted(PPOCRV6_LANGS)),
+        )
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
     logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
     logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")
@@ -1252,6 +1371,7 @@ def main() -> None:
     logger.info("======================")
 
     acquire_singleton_lock()
+    preload_custom_ocr_engine()
     wait_for_paperless()
     start_health_server()
 

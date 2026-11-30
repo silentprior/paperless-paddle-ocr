@@ -46,9 +46,11 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 
 | Variable | Default | Description |
 |---|---|---|
-| `OCR_LANG` | `en` | Language code — e.g. `en`, `ch`, `fr`, `de`, `ja` |
+| `OCR_LANG` | `en` | PaddleOCR language code, e.g. `en`, `ch`, `fr`, `de`, `japan`, `ru`, `ar`, `ur`, `hi` (`ja`/`zh`/`ko` are accepted as aliases). Selects the model, see [Languages and models](#languages-and-models) |
 | `OCR_DPI` | `200` | PDF render DPI. Higher = better quality, slower |
-| `OCR_TIER` | `small` | Model tier: `tiny` (fastest) \| `small` (balanced, default) \| `medium` (most accurate, slowest) |
+| `OCR_TIER` | `small` | PP-OCRv6 model tier: `tiny` (fastest) \| `small` (balanced, default) \| `medium` (most accurate, slowest). Ignored for languages that use a PP-OCRv5 model |
+| `OCR_REC_MODEL` | *(unset)* | Explicit PaddleOCR recognition model name, e.g. `arabic_PP-OCRv5_mobile_rec`. Overrides the `OCR_LANG`/`OCR_TIER` choice |
+| `OCR_DET_MODEL` | *(unset)* | Explicit detection model name. Only valid with `OCR_REC_MODEL`; defaults to `PP-OCRv6_<tier>_det` for a PP-OCRv6 rec model, else `PP-OCRv5_server_det` |
 | `OCR_ENGINE` | `paddle` | Inference backend: `paddle` \| `onnxruntime` \| `openvino`. `openvino` is notably faster on Intel CPUs but requires the `openvino` package (see `requirements.txt`) |
 | `OCR_ENABLE_MKLDNN` | `false` | Enable the oneDNN CPU backend. Off by default — it can crash on some CPU/model combinations |
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference |
@@ -56,6 +58,37 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, and where extracted OCR text is cached (under `results/`) before a paperless update. Mount this as a volume so models survive restarts/rebuilds and OCR results survive a failed update — see [Troubleshooting](#troubleshooting) |
+
+### Languages and models
+
+PP-OCRv6 is one model covering Chinese (`ch`, `chinese_cht`), English,
+Japanese (`japan`) and the Latin-script languages (`fr`, `de`, `es`, `it`,
+`pt`, `nl`, `pl`, `tr`, ...). For those, the worker uses
+`PP-OCRv6_<OCR_TIER>_det/_rec`.
+
+Any other language gets PaddleOCR's PP-OCRv5 model for its script, with
+`PP-OCRv5_server_det` for detection. `OCR_TIER` doesn't apply:
+
+| Script | Example `OCR_LANG` | Recognition model |
+|---|---|---|
+| Arabic | `ar`, `fa`, `ur`, `ug`, `ps`, `ku`, `sd` | `arabic_PP-OCRv5_mobile_rec` |
+| East Slavic | `ru`, `uk`, `be` | `eslav_PP-OCRv5_mobile_rec` |
+| Other Cyrillic | `bg`, `mn`, `rs_cyrillic`, ... | `cyrillic_PP-OCRv5_mobile_rec` |
+| Devanagari | `hi`, `mr`, `ne`, ... | `devanagari_PP-OCRv5_mobile_rec` |
+| Korean | `korean` | `korean_PP-OCRv5_mobile_rec` |
+| Thai / Greek / Tamil / Telugu | `th` / `el` / `ta` / `te` | `<code>_PP-OCRv5_mobile_rec` |
+
+PaddleOCR documents the Korean, Thai, Greek and East Slavic models as also
+reading English and digits, so documents mixing one of those scripts with
+English need only one pass. The startup log's `OCR MODELS` line shows what was picked.
+
+Set `OCR_REC_MODEL` (and optionally `OCR_DET_MODEL`) to pick a model
+directly, e.g. a script model for a language code PaddleOCR maps differently,
+or `PP-OCRv6_medium_rec` with a smaller detection tier. When the model
+choice isn't the default PP-OCRv6 one, the engine is built at startup, so a
+bad model name or unknown language exits right away instead of failing every
+document. Each container handles one model. For documents in two non-Latin
+scripts, run a second worker with its own tags and model.
 
 ## Logging
 

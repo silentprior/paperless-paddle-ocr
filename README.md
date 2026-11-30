@@ -188,8 +188,9 @@ Most commonly changed:
 | `PAPERLESS_API_TOKEN` | *(required)* | Paperless API token |
 | `PAPERLESS_INPUT_TAG` | *(none, all docs)* | Only process documents with this tag |
 | `PAPERLESS_REPROCESS` | `false` | Reprocess completed documents; documents being processed remain excluded |
-| `OCR_LANG` | `en` | PaddleOCR language code |
-| `OCR_TIER` | `small` | Model tier: `tiny` \| `small` \| `medium` |
+| `OCR_LANG` | `en` | PaddleOCR language code; non-Latin scripts (e.g. `ar`, `ru`, `hi`) use PaddleOCR's PP-OCRv5 script models, see [docs](docs/CONFIGURATION.md#languages-and-models) |
+| `OCR_TIER` | `small` | PP-OCRv6 model tier: `tiny` \| `small` \| `medium` |
+| `OCR_REC_MODEL` | *(unset)* | Explicit recognition model, e.g. `arabic_PP-OCRv5_mobile_rec` (optional `OCR_DET_MODEL`) |
 | `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
 | `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | Re-queue documents left with the processing tag by an interrupted worker (single worker only) |
