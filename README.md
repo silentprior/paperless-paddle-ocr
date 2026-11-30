@@ -4,7 +4,8 @@
 
 > Fork of [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr)
 > with a hashed dependency lockfile, Python 3.13, HTTP timeouts, OCR progress
-> logging and a liveness-aware health check. Images are published to
+> logging, a liveness-aware health check, an optional webhook trigger,
+> stale-claim recovery and per-document language/model selection. Images are published to
 > `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64). See [CHANGELOG.md](CHANGELOG.md).
 
 A small, CPU-friendly sidecar worker that OCRs [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx)
@@ -23,6 +24,15 @@ handwriting-adjacent text, or non-Latin scripts.
   [PyMuPDF](https://pymupdf.readthedocs.io/), a pure-Python wheel
 - **Tag-driven workflow** — pick up documents by an input tag, mark them
   done/failed with output/error tags, skip anything already processed
+- **Multiple languages** — Chinese, English, Japanese and Latin-script
+  languages with PP-OCRv6, plus Arabic, Cyrillic, Devanagari, Korean, Thai,
+  Greek and more with PaddleOCR's script models. Set a default language, or
+  [pick the model per document with a paperless tag](#multiple-language-support)
+- **Instant start with a webhook** (optional) — a paperless-ngx Workflow can
+  trigger a run the moment a document is tagged; polling stays as a fallback
+- **Self-healing** — documents left half-done by a restart or crash are
+  re-queued automatically, and OCR text is saved before each paperless
+  update so a failed update retries without redoing the OCR
 - **Fully configurable via environment variables** — no code changes needed
   for day-to-day tuning (language, model tier, DPI, engine, thread count...)
 - **Daemon or one-shot** run modes, dry-run mode for safe testing
@@ -149,6 +159,159 @@ If paperless logs that it refused to send the webhook to an internal
 address or port, check the webhook URL restrictions in the paperless-ngx
 configuration docs.
 
+## Multiple language support
+
+PaddleOCR reads many scripts, but each recognition model reads only some of
+them. This section covers how the worker picks a model and the three ways
+you can control that choice.
+
+### Detection vs recognition models
+
+PaddleOCR reads a page in two steps, and each step uses its own model:
+
+| Step | Model setting | What it does | Language-specific? |
+|---|---|---|---|
+| **Detection** (`det`) | `OCR_DET_MODEL` | Finds *where* the text is and draws a box around each line | Mostly no. It only finds text, it doesn't read it |
+| **Recognition** (`rec`) | `OCR_REC_MODEL` | Reads the characters inside each box | **Yes.** An English model can't read Arabic and the reverse |
+
+So the **recognition model decides which languages can be read**. The
+detection model mostly affects speed and how well lines are found. You
+rarely need to set it: the worker picks a sensible detection model for
+whatever recognition model is in use.
+
+Model names show which is which. `arabic_PP-OCRv5_mobile_rec` is a
+recognition model and `PP-OCRv5_server_det` is a detection model. In
+`PP-OCRv6_small_rec`, `small` is the tier, set with `OCR_TIER`.
+
+Page rotation (`OCR_DOC_ORIENTATION`) and page straightening
+(`OCR_DOC_UNWARPING`) use separate preprocessing models. They don't depend
+on the language.
+
+### Which model reads which language
+
+**PP-OCRv6**, the default, is one recognition model for Chinese (`ch`,
+`chinese_cht`), English, Japanese (`japan`) and the Latin-script languages
+(`fr`, `de`, `es`, `it`, `pt`, `nl`, `pl`, `tr`, ...). A document mixing any
+of these needs no special setup. It comes in three tiers (`OCR_TIER`):
+`tiny`, `small` (default) and `medium`.
+
+**Other scripts** use PaddleOCR's PP-OCRv5 model for that script, paired with
+`PP-OCRv5_server_det`. `OCR_TIER` doesn't apply to these:
+
+| Script | Language codes | Recognition model | Also reads English? |
+|---|---|---|---|
+| Arabic | `ar`, `fa`, `ur`, `ug`, `ps`, `ku`, `sd` | `arabic_PP-OCRv5_mobile_rec` | Yes |
+| East Slavic | `ru`, `uk`, `be` | `eslav_PP-OCRv5_mobile_rec` | Yes |
+| Other Cyrillic | `bg`, `mn`, `rs_cyrillic`, ... | `cyrillic_PP-OCRv5_mobile_rec` | |
+| Devanagari | `hi`, `mr`, `ne`, ... | `devanagari_PP-OCRv5_mobile_rec` | |
+| Korean | `korean` (or `ko`) | `korean_PP-OCRv5_mobile_rec` | Yes |
+| Thai / Greek / Tamil / Telugu | `th` / `el` / `ta` / `te` | `<code>_PP-OCRv5_mobile_rec` | Thai, Greek: yes |
+
+"Also reads English" follows PaddleOCR's own model documentation. Each
+document is OCR'd with **one** model. For a document mixing English with
+Arabic, Russian, Korean, Thai or Greek, the script model handles both. For
+other mixes, pick the model for the script that matters most.
+
+`ja`, `zh` and `ko` are accepted as aliases for PaddleOCR's `japan`, `ch` and
+`korean`.
+
+### Three ways to choose the model
+
+| Method | Setting | Applies to | Use it when |
+|---|---|---|---|
+| 1. Language code | `OCR_LANG` | Every document | Your documents are mostly in one language. This is the normal setting |
+| 2. Explicit model | `OCR_REC_MODEL` (+ optional `OCR_DET_MODEL`) | Every document | You want a specific model by name, e.g. a different tier for detection and recognition |
+| 3. Per-document tag | `OCR_TAG_MODELS` | Only documents carrying a model tag | Your library mixes languages and you want to choose per document |
+
+Methods 1 and 2 set the **default model**. Method 3 overrides the default for
+tagged documents only. Precedence: **model tag > `OCR_REC_MODEL` > `OCR_LANG`**.
+
+#### 1. `OCR_LANG`: by language code
+
+```yaml
+OCR_LANG: "ar"     # every document uses the Arabic model
+```
+
+The worker turns the code into models: PP-OCRv6 at `OCR_TIER` for the
+PP-OCRv6 languages, otherwise the script model from the table above.
+
+#### 2. `OCR_REC_MODEL` / `OCR_DET_MODEL`: by model name
+
+```yaml
+OCR_REC_MODEL: "PP-OCRv6_medium_rec"   # most accurate recognition...
+OCR_DET_MODEL: "PP-OCRv6_small_det"    # ...with faster detection
+```
+
+- `OCR_REC_MODEL` overrides `OCR_LANG`. `OCR_TIER` still sets the default
+  detection model.
+- `OCR_DET_MODEL` is optional and **only valid together with
+  `OCR_REC_MODEL`**. On its own it would make PaddleOCR fall back to its
+  default recognition model, so the worker refuses to start. If unset,
+  detection is paired automatically: `PP-OCRv6_<OCR_TIER>_det` for a
+  PP-OCRv6 recognition model, else `PP-OCRv5_server_det`.
+
+#### 3. `OCR_TAG_MODELS`: per document, with paperless tags
+
+Keep your input tag (`to_ocr`) as the way documents are queued. Add a second
+"model tag" to a document to choose its model:
+
+```yaml
+PAPERLESS_INPUT_TAG: "to_ocr"
+OCR_TAG_MODELS: "ppocr_ar=ar, ppocr_ru=ru, ppocr_hi=devanagari_PP-OCRv5_mobile_rec"
+```
+
+| Tags on the document | Model used |
+|---|---|
+| `to_ocr` | The default model (methods 1/2) |
+| `to_ocr` + `ppocr_ar` | `arabic_PP-OCRv5_mobile_rec` + `PP-OCRv5_server_det` |
+| `to_ocr` + `ppocr_ru` | `eslav_PP-OCRv5_mobile_rec` + `PP-OCRv5_server_det` |
+| `ppocr_ar` alone | Nothing. Only the input tag queues a document |
+| `to_ocr` + `ppocr_ar` + `ppocr_ru` | Not OCR'd: conflicting model tags (see below) |
+
+`OCR_TAG_MODELS` is a comma-separated list of `tag=value` pairs. The tag
+names are yours to choose. Each value is one of:
+
+| Value form | Example | Meaning |
+|---|---|---|
+| Language code | `ppocr_ar=ar` | Same as setting `OCR_LANG=ar` for this document |
+| Recognition model (ends in `_rec`) | `ppocr_en_hq=PP-OCRv6_medium_rec` | Same as `OCR_REC_MODEL`. Detection is paired automatically |
+| `rec:det` pair | `ppocr_hi=devanagari_PP-OCRv5_mobile_rec:PP-OCRv5_server_det` | Same as setting both `OCR_REC_MODEL` and `OCR_DET_MODEL` |
+
+How model tags behave:
+
+- **The input tag is still required.** Model tags only choose the model, so
+  the paperless webhook workflow needs only its one trigger on `to_ocr`.
+  paperless workflow triggers match exact tag names, so a trigger per
+  language would otherwise be needed.
+- **Model tags are kept** after OCR, as a record of the document's language.
+  Re-applying `to_ocr` later re-OCRs it with the same model.
+- **Conflicts.** If a document's model tags pick *different* models, it is
+  not OCR'd. The input tag is removed and the error tag (if set) is applied.
+  Remove the extra model tag and re-apply `to_ocr`. Two tags that pick the
+  same model are fine.
+- **Startup.** Missing model tags are created in paperless so they show up
+  in the tag picker. Every mapped model is loaded at startup, so a misspelled
+  model name stops the worker right away instead of failing documents.
+  Loaded models stay in memory, a few hundred MB each.
+- Tag names are case-insensitive and can't reuse a tag the worker manages
+  itself (input, output, error, processing, processed).
+
+### Checking which model was used
+
+At startup the log shows the default model and every tag mapping:
+
+```
+OCR MODELS             : PP-OCRv6_small_det + PP-OCRv6_small_rec
+OCR TAG MODEL          : ppocr_ar -> PaddleOCR's PP-OCRv5 model for lang=ar (OCR_TIER not used)
+OCR TAG MODEL          : ppocr_hi -> PP-OCRv5_server_det + devanagari_PP-OCRv5_mobile_rec
+```
+
+Each document that has a model tag logs which models it got:
+
+```
+[DOC:42] Using PP-OCRv5_server_det + arabic_PP-OCRv5_mobile_rec (tag ppocr_ar)
+```
+
 ## How it works
 
 1. Release stale claims: any document still carrying both
@@ -176,37 +339,79 @@ configuration docs.
 
 ## Configuration
 
-All configuration is via environment variables. See
-[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for the full reference
-table, or the docstring at the top of [`ocr_worker.py`](ocr_worker.py).
+All configuration is via environment variables. Every variable is listed
+below. [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) has the longer
+explanations, and the docstring at the top of [`ocr_worker.py`](ocr_worker.py)
+has the same list.
 
 Having trouble with a large document failing to update after OCR? See
 [Troubleshooting](docs/CONFIGURATION.md#troubleshooting).
 
-Most commonly changed:
+**Paperless connection**
 
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERLESS_BASE_URL` | *(required)* | URL of your paperless-ngx instance |
 | `PAPERLESS_API_TOKEN` | *(required)* | Paperless API token |
-| `PAPERLESS_INPUT_TAG` | *(none, all docs)* | Only process documents with this tag |
-| `PAPERLESS_REPROCESS` | `false` | Reprocess completed documents; documents being processed remain excluded |
-| `OCR_LANG` | `en` | PaddleOCR language code; non-Latin scripts (e.g. `ar`, `ru`, `hi`) use PaddleOCR's PP-OCRv5 script models, see [docs](docs/CONFIGURATION.md#languages-and-models) |
-| `OCR_TIER` | `small` | PP-OCRv6 model tier: `tiny` \| `small` \| `medium` |
-| `OCR_REC_MODEL` | *(unset)* | Explicit recognition model, e.g. `arabic_PP-OCRv5_mobile_rec` (optional `OCR_DET_MODEL`) |
-| `OCR_TAG_MODELS` | *(unset)* | Per-document model by tag, e.g. `ppocr_ar=ar, ppocr_ru=ru`: a document tagged `to_ocr` + `ppocr_ar` uses the Arabic model. See [docs](docs/CONFIGURATION.md#choosing-a-model-per-document) |
-| `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` |
+| `PAPERLESS_VERIFY_SSL` | `true` | `false` skips TLS certificate checks (self-signed certs) |
+| `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s), so a stalled paperless can't hang the worker |
+
+**Tags**
+
+| Variable | Default | Description |
+|---|---|---|
+| `PAPERLESS_INPUT_TAG` | *(none, all docs)* | Only process documents with this tag. It's removed after processing, so re-apply it to OCR again |
+| `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag applied after a successful OCR |
+| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied when OCR fails, after repeated interruptions, or for conflicting model tags. Removed on a later success |
+| `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary tag that claims a document while it's being OCR'd |
+| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Marks a document as done (legacy alias: `PAPERLESS_TRACKING_TAG`) |
+| `PAPERLESS_REPROCESS` | `false` | OCR documents again even if they have the processed tag |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
-| `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | Re-queue documents left with the processing tag by an interrupted worker (single worker only) |
+| `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of each run, re-queue documents an interrupted worker left with the processing tag (one worker per paperless only) |
 | `PAPERLESS_MAX_RECOVERIES` | `3` | Interruptions per document before giving up with the error tag |
-| `OCR_DOC_ORIENTATION` | `true` | Fix whole-page rotation before OCR; `false` if pages are always upright |
-| `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc); `false` is faster for flat scans |
-| `OCR_PROGRESS_PERCENT` | `25` | Log progress every N% of a multi-page PDF; `0` disables |
-| `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress this long; `0` disables |
-| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polls; in webhook mode the fallback poll (`0` = webhook only) |
-| `PAPERLESS_TRIGGER_MODE` | `poll` | `poll` (timer only) or `webhook` (`POST /trigger` starts a run immediately) |
+
+**Running and triggering**
+
+| Variable | Default | Description |
+|---|---|---|
+| `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once and exit) |
+| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polls. In webhook mode this is the fallback poll (`0` = webhook only) |
+| `PAPERLESS_TRIGGER_MODE` | `poll` | `poll` (timer only) or `webhook` (`POST /trigger` starts a run immediately). See [webhook setup](#3-optional-start-ocr-instantly-with-a-paperless-webhook) |
 | `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret required on `POST /trigger` (`Authorization: Bearer …` or `X-Webhook-Token`) |
-| `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum gap between a run ending and a webhook-triggered run; `0` disables |
+| `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum gap between a run ending and a webhook-triggered run, so the worker's own tag edits can't loop. `0` disables |
+| `PAPERLESS_DELAY_SECONDS` | `1` | Seconds to sleep between documents within a run |
+| `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API at startup |
+
+**Language and model selection.** See [Multiple language support](#multiple-language-support).
+
+| Variable | Default | Description |
+|---|---|---|
+| `OCR_LANG` | `en` | Default language code (`en`, `fr`, `ch`, `japan`, `ar`, `ru`, `hi`, ...). Picks the default **recognition** model, which decides what can be read |
+| `OCR_TIER` | `small` | PP-OCRv6 size: `tiny` (fastest) \| `small` \| `medium` (most accurate). Not used by PP-OCRv5 script models |
+| `OCR_REC_MODEL` | *(unset)* | Default **recognition** model by name, e.g. `arabic_PP-OCRv5_mobile_rec`. Overrides `OCR_LANG` |
+| `OCR_DET_MODEL` | *(unset)* | Default **detection** model by name (finds where text is). Only valid with `OCR_REC_MODEL`. Paired automatically if unset |
+| `OCR_TAG_MODELS` | *(unset)* | Per-document model by tag, e.g. `ppocr_ar=ar, ppocr_ru=ru`. A document tagged `to_ocr` + `ppocr_ar` uses the Arabic model |
+
+**OCR processing**
+
+| Variable | Default | Description |
+|---|---|---|
+| `OCR_DPI` | `200` | PDF render resolution. Higher is more accurate but slower |
+| `OCR_ENGINE` | `paddle` | Backend: `paddle` \| `onnxruntime` \| `openvino` (fastest on Intel CPUs, see [docs](docs/CONFIGURATION.md#enabling-the-openvino-backend)) |
+| `OCR_THREADS` | `4` | CPU threads for inference |
+| `OCR_ENABLE_MKLDNN` | `false` | oneDNN CPU backend. Off by default because it crashes on some CPU/model combinations |
+| `OCR_DOC_ORIENTATION` | `true` | Fix whole-page rotation before OCR. `false` if pages are always upright |
+| `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc). `false` is faster and can be better for flat scans |
+| `OCR_CACHE_DIR` | `/app/.paddle_cache` | Model downloads, plus OCR text saved before each paperless update so a failed update can retry without redoing the OCR. Mount it as a volume |
+
+**Monitoring**
+
+| Variable | Default | Description |
+|---|---|---|
+| `OCR_PROGRESS_PERCENT` | `25` | Log pages done, elapsed time and ETA every N% of a multi-page PDF. `0` disables |
+| `PAPERLESS_HEALTH_PORT` | `8080` | Port for `/health` (Docker `HEALTHCHECK`) and `/trigger` (webhook) |
+| `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress for this long. Idle time between runs is always healthy. `0` disables |
+| `LOG_LEVEL` | `INFO` | `DEBUG` adds per-page word counts and confidence |
 
 ## Building the image locally
 
@@ -257,6 +462,9 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full workflow, and
   instances with thousands of matching documents per run haven't been
   load-tested
 - OCR quality depends heavily on scan quality and the chosen `OCR_TIER`/`OCR_DPI`
+- Each document is OCR'd with one model. Documents mixing two non-Latin
+  scripts read best in whichever script the chosen model covers. See
+  [Multiple language support](#multiple-language-support)
 
 
 ## License
