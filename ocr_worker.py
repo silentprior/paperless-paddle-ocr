@@ -30,11 +30,13 @@ Tagging / workflow
 PAPERLESS_INPUT_TAG       Only process documents with this tag (default: all);
                            removed once processed so re-apply to OCR again
 PAPERLESS_OUTPUT_TAG      Tag to apply after successful OCR (optional)
-PAPERLESS_ERROR_TAG       Tag to apply if OCR fails (optional)
+PAPERLESS_ERROR_TAG       Tag to apply if OCR fails (optional); the input
+                           tag is removed too, so re-apply it to retry
 PAPERLESS_PROCESSING_TAG  Temporary tag used while a document is being OCR'd
                            (default: paddle_processing)
 PAPERLESS_PROCESSED_TAG   Tag used to mark docs as "already processed"
-                           (default: paddle_processed)
+                           (default: paddle_processed). Set it to the same
+                           value as PAPERLESS_OUTPUT_TAG to use one tag
 PAPERLESS_REPROCESS       Re-OCR documents that already have the tracking
                            tag ("true"/"false", default: false)
 PAPERLESS_DRY_RUN         Log what would happen but don't write anything
@@ -1176,10 +1178,16 @@ def process_document(doc: dict) -> None:
                 try:
                     updated_tags = set(current_tags)
                     if claimed and processing_tag_id:
-                        # Undo the provisional claim so the document is
-                        # retried on a future run instead of being treated as
-                        # permanently "done".
+                        # Release the claim so the document isn't left
+                        # looking like it's still being processed.
                         updated_tags.discard(processing_tag_id)
+                    if input_tag_id:
+                        # Take the document out of the queue, like the
+                        # stale-claim and model-conflict paths do. Keeping the
+                        # input tag would re-OCR a document that fails every
+                        # time (corrupt file, OOM on a huge PDF) on every
+                        # poll. Re-apply the input tag to retry it.
+                        updated_tags.discard(input_tag_id)
                     if Config.PAPERLESS_ERROR_TAG:
                         error_tag_id = get_or_create_tag_id(Config.PAPERLESS_ERROR_TAG)
                         if error_tag_id:

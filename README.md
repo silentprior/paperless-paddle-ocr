@@ -331,8 +331,11 @@ Each document that has a model tag logs which models it got:
    model picked by the document's `OCR_TAG_MODELS` tag if it has one
 7. `PATCH` the document's `content` field in paperless-ngx with the
   extracted text, remove the processing tag and the input tag, and apply the
-  processed/output tag. On OCR failure, remove the processing tag and apply the error tag; on
-  final-update failure, make a best-effort attempt to remove the processing tag.
+  processed/output tag. On OCR failure, remove the processing tag and the input
+  tag and apply the error tag, so the document leaves the queue (re-apply the
+  input tag to retry). On final-update failure, make a best-effort attempt to
+  remove the processing tag; the input tag stays and the cached OCR text is
+  reused on the next run.
 8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
    (oneshot mode). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
    ends the sleep early (see [webhook trigger](#3-optional-start-ocr-instantly-with-a-paperless-webhook))
@@ -362,9 +365,9 @@ Having trouble with a large document failing to update after OCR? See
 |---|---|---|
 | `PAPERLESS_INPUT_TAG` | *(none, all docs)* | Only process documents with this tag. It's removed after processing, so re-apply it to OCR again |
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag applied after a successful OCR |
-| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied when OCR fails, after repeated interruptions, or for conflicting model tags. Removed on a later success |
+| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied when OCR fails, after repeated interruptions, or for conflicting model tags. The input tag is removed at the same time, so re-apply it to retry. Removed on a later success |
 | `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary tag that claims a document while it's being OCR'd |
-| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Marks a document as done (legacy alias: `PAPERLESS_TRACKING_TAG`) |
+| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Marks a document as done, and done documents are skipped (legacy alias: `PAPERLESS_TRACKING_TAG`). Set it to the same tag as `PAPERLESS_OUTPUT_TAG` (e.g. both `ocr_done`) to get one "done" tag instead of two; see [One done tag](docs/CONFIGURATION.md#one-done-tag-instead-of-two) |
 | `PAPERLESS_REPROCESS` | `false` | OCR documents again even if they have the processed tag |
 | `PAPERLESS_DRY_RUN` | `false` | Log intended changes without writing them |
 | `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of each run, re-queue documents an interrupted worker left with the processing tag (one worker per paperless only) |

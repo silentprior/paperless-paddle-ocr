@@ -19,14 +19,54 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 |---|---|---|
 | `PAPERLESS_INPUT_TAG` | *(none — all docs)* | Only process documents carrying this tag. Removed from a document once it has been processed, so re-apply it to OCR that document again |
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag applied after a successful OCR |
-| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; removed automatically on a later success |
+| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; the input tag is removed at the same time, so re-apply it to retry. Removed automatically on a later success |
 | `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary internal tag applied while a document is being OCR'd |
-| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Tag used to mark a document as successfully processed |
+| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Tag used to mark a document as successfully processed; documents with it are skipped. May be the same tag as `PAPERLESS_OUTPUT_TAG` (see [One done tag](#one-done-tag-instead-of-two)) |
 | `PAPERLESS_TRACKING_TAG` | `paddle_processed` | Legacy alias for `PAPERLESS_PROCESSED_TAG`; used only when the preferred variable is unset |
 | `PAPERLESS_REPROCESS` | `false` | If `true`, ignore the processed tag and OCR matching docs again; documents with the processing tag are still skipped |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing anything to paperless |
 | `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of every poll, remove `PAPERLESS_PROCESSING_TAG` from documents an interrupted worker left behind so they are retried. **Assumes one worker per paperless instance**; set `false` if you run several. See [Documents stuck with the processing tag](#documents-stuck-with-the-processing-tag) |
 | `PAPERLESS_MAX_RECOVERIES` | `3` | How many times a document's stale claim is released before giving up: the error tag is applied and the document leaves the queue. `0` gives up on the first interruption |
+
+### What happens to the tags
+
+The worker queues documents that have `PAPERLESS_INPUT_TAG` and don't have
+`PAPERLESS_PROCESSING_TAG` or (unless `PAPERLESS_REPROCESS=true`)
+`PAPERLESS_PROCESSED_TAG`. Every outcome leaves a document either done, out
+of the queue, or queued for a deliberate retry, so you don't need paperless
+workflows that remove the input tag afterwards.
+
+| Outcome | Input tag | Processing tag | Other tags |
+|---|---|---|---|
+| Success | removed | removed | processed + output tags added, error tag removed |
+| OCR error | removed | removed | error tag added |
+| Interrupted (restart, OOM kill) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES`: error tag added, input tag removed |
+| Conflicting model tags | removed | never applied | error tag added |
+| Unsupported file type | removed | never applied | none |
+| Final update rejected (e.g. 400 on a huge PDF) | kept, retried | removed | none; the OCR text is cached so the retry doesn't OCR again |
+| Download failed | kept, retried | never applied | none |
+
+To retry a document that got the error tag, add the input tag again.
+
+### One done tag instead of two
+
+`PAPERLESS_PROCESSED_TAG` (default `paddle_processed`) is the tag the worker
+uses to skip documents it has already done. `PAPERLESS_OUTPUT_TAG` is an
+optional extra tag for you. If you set both, every OCR'd document ends up
+with two tags that mean the same thing. To use just one, give both
+variables the same value:
+
+```yaml
+PAPERLESS_OUTPUT_TAG: "ocr_done"
+PAPERLESS_PROCESSED_TAG: "ocr_done"
+```
+
+Existing documents that already have both tags are fine: they still carry
+`ocr_done`, so they stay skipped. After restarting the worker you can delete
+the old `paddle_processed` tag in paperless (*Tags → paddle_processed →
+Delete*), which removes it from every document. Only do that if every
+document with `paddle_processed` also has `ocr_done`. Otherwise any of them
+that still have the input tag would be OCR'd again.
 
 ## Run behaviour
 
