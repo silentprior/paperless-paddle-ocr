@@ -1,3 +1,6 @@
+# Dependabot: weekly checks of every ecosystem in this repo.
+# Minor/patch bumps are grouped into one PR per ecosystem; major bumps get
+# their own PR so each can be merged or closed independently.
 version: 2
 updates:
   # requirements.in / requirements.txt are a pip-compile pair; Dependabot
@@ -6,15 +9,44 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
-
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(pip)"
+    groups:
+      pip-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
-
-  # Only the manual build-image workflow uses actions; monthly is plenty.
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(docker)"
+    groups:
+      docker-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(actions)"
+    groups:
+      actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
