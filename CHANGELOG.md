@@ -8,6 +8,10 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Documented using one "done" tag: setting `PAPERLESS_PROCESSED_TAG` to the
+  same value as `PAPERLESS_OUTPUT_TAG` (e.g. both `ocr_done`) replaces the
+  separate `paddle_processed` tag. Added a table of what happens to each tag
+  for every outcome.
 - Per-document OCR model selection by tag. `OCR_TAG_MODELS` maps paperless
   tags to models (`ppocr_ar=ar, ppocr_hi=devanagari_PP-OCRv5_mobile_rec`,
   values are a language code, a `*_rec` model, or `rec:det`). A document
@@ -44,6 +48,14 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - `OCR_REC_MODEL` / `OCR_DET_MODEL` pick PaddleOCR models explicitly
   (e.g. `arabic_PP-OCRv5_mobile_rec`), overriding `OCR_LANG`/`OCR_TIER`.
   The startup log now shows the resolved models on an `OCR MODELS` line.
+
+### Changed
+- A document whose OCR fails now has its input tag removed along with the
+  processing tag, and gets the error tag. Before, it kept the input tag and
+  was OCR'd again on every poll, so a document that fails every time (a
+  corrupt file, an out-of-memory kill on a huge PDF) looped forever unless a
+  paperless workflow removed the tag. This matches the stale-claim and
+  model-conflict paths. Re-apply the input tag to retry.
 
 ### Fixed
 - `OCR_LANG` was silently ignored: the worker always passed explicit
