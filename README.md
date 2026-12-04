@@ -460,7 +460,10 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full workflow, and
   any processing tag it finds at the start of a poll is orphaned. Set
   `PAPERLESS_RECOVER_STALE_CLAIMS=false` if you run more than one
 - `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels
-  on PyPI after 3.2.2
+  on PyPI after 3.2.2, and this image uses 3.3.x. An arm64 image would need
+  its own lockfile pinned to an older paddlepaddle, and I have no arm64
+  hardware to test that it OCRs correctly. If you run arm64 and are willing
+  to test, open an issue
 - Tested against paperless-ngx's documents/tags API; large paperless
   instances with thousands of matching documents per run haven't been
   load-tested
