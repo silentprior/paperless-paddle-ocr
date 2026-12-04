@@ -1,0 +1,20 @@
+# Direct runtime dependencies (loose ranges).
+#
+# requirements.txt is the hashed lockfile generated from this file and is
+# what the Docker image installs. Do not edit requirements.txt by hand;
+# change this file and run `make lock` instead.
+#
+# The lock is resolved for the image's platform: CPython 3.13, linux x86_64.
+
+requests>=2.32,<3
+numpy>=1.26
+Pillow>=10.4
+
+# PDF rendering: self-contained wheel, no poppler / system binaries needed.
+# Capped below 2.0: PyMuPDF 2.x bundles pymupdf-layout/pymupdf4llm and pulls
+# in onnxruntime, none of which is used for plain page rendering.
+pymupdf>=1.28.2,<2
+
+# OCR engine (PP-OCRv6 requires PaddleOCR >= 3.7, which needs Paddle 3.x)
+paddlepaddle>=3.3,<4
+paddleocr>=3.7,<4

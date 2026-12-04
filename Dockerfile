@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
-FROM python:3.11-slim-bookworm
+# Python 3.13 is the newest CPython that paddlepaddle publishes wheels for.
+FROM python:3.13-slim-trixie
 
 # System dependencies:
 # - curl          : for the container HEALTHCHECK
 # - libgl1        : OpenGL, required by OpenCV (a PaddleOCR dependency)
-# - libglib2.0-0, libsm6, libxext6, libxrender1 : required by OpenCV/Paddle
+# - libglib2.0-0t64, libsm6, libxext6, libxrender1 : required by OpenCV/Paddle
 # - libgomp1      : OpenMP, used by Paddle's CPU math kernels
 #
 # Note: poppler-utils is intentionally NOT installed — PDF pages are
@@ -13,7 +14,7 @@ FROM python:3.11-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     libgl1 \
-    libglib2.0-0 \
+    libglib2.0-0t64 \
     libsm6 \
     libxext6 \
     libxrender1 \
@@ -24,8 +25,10 @@ WORKDIR /app
 
 # Install Python dependencies first so this layer is cached across code
 # changes (only invalidated when requirements.txt changes).
+# requirements.txt is a hashed lockfile generated from requirements.in
+# (`make lock`), so every build installs exactly the same packages.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --disable-pip-version-check --require-hashes -r requirements.txt
 
 # Application code
 COPY ocr_worker.py .

@@ -1,6 +1,10 @@
+import hashlib
 from unittest.mock import MagicMock
 
 import ocr_worker
+
+# Cache files are keyed by the sha256 of the downloaded bytes.
+_FAKE_PDF_SHA256 = hashlib.sha256(b"%PDF-fake").hexdigest()
 
 
 def _mock_response(content=b"", headers=None, status_code=200):
@@ -179,6 +183,69 @@ def test_process_document_rolls_back_claim_on_ocr_failure(monkeypatch):
     cleanup_response.raise_for_status.assert_called_once()
 
 
+def test_process_document_removes_input_tag_on_ocr_failure(monkeypatch):
+    """A failed OCR leaves the queue: input and processing tags are removed
+    and the error tag is applied, so a document that fails every time isn't
+    re-OCR'd on every poll. Re-applying the input tag retries it."""
+    ocr_worker._TAG_ID_CACHE.clear()
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", False)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSED_TAG", "paddle_processed")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_OUTPUT_TAG", "ocr_done")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", "ocr_failed")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    monkeypatch.setattr(
+        ocr_worker,
+        "get_or_create_tag_id",
+        lambda name: 7 if name == "to_ocr" else _tag_id_lookup(name),
+    )
+    monkeypatch.setattr(
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+    )
+    patch_mock = MagicMock(side_effect=[_mock_response(), _mock_response()])
+    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+
+    def failing_extract_text(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ocr_worker, "extract_text", failing_extract_text)
+
+    ocr_worker.process_document({"id": 457, "title": "Bad Doc", "tags": [7, 99]})
+
+    assert patch_mock.call_count == 2
+    assert patch_mock.call_args_list[0].kwargs["json"]["tags"] == [7, 99, 11]
+    # Input (7) and processing (11) gone, unrelated tag (99) kept, error (30) added.
+    assert patch_mock.call_args_list[1].kwargs["json"]["tags"] == [30, 99]
+
+
+def test_process_document_processed_tag_can_double_as_output_tag(monkeypatch):
+    """Setting PAPERLESS_PROCESSED_TAG to the same tag as PAPERLESS_OUTPUT_TAG
+    leaves a single "done" tag on the document instead of two."""
+    ocr_worker._TAG_ID_CACHE.clear()
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", False)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSED_TAG", "ocr_done")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_OUTPUT_TAG", "ocr_done")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", "ocr_failed")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    monkeypatch.setattr(
+        ocr_worker,
+        "get_or_create_tag_id",
+        lambda name: 7 if name == "to_ocr" else _tag_id_lookup(name),
+    )
+    monkeypatch.setattr(
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+    )
+    patch_mock = MagicMock(side_effect=[_mock_response(), _mock_response()])
+    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
+
+    ocr_worker.process_document({"id": 458, "title": "Doc", "tags": [7, 30]})
+
+    # Input (7), processing (11) and a stale error tag (30) removed; only ocr_done (20) left.
+    assert patch_mock.call_args_list[1].kwargs["json"]["tags"] == [20]
+
+
 def test_process_document_removes_processing_tag_when_final_update_fails(monkeypatch):
     ocr_worker._TAG_ID_CACHE.clear()
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", False)
@@ -190,7 +257,7 @@ def test_process_document_removes_processing_tag_when_final_update_fails(monkeyp
     monkeypatch.setattr(
         ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
     )
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *args: "hello world")
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
 
     import requests
 
@@ -252,11 +319,10 @@ def test_process_document_caches_text_and_clears_it_on_success(monkeypatch, tmp_
     monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
     monkeypatch.setattr(ocr_worker.SESSION, "patch", MagicMock(return_value=_mock_response()))
 
-    doc = {"id": 999, "title": "Cached Doc", "tags": [], "checksum": "abc123"}
+    doc = {"id": 999, "title": "Cached Doc", "tags": []}
     ocr_worker.process_document(doc)
 
-    cache_path = tmp_path / "999-abc123.txt"
-    assert not cache_path.exists()
+    assert not list(tmp_path.iterdir())
 
 
 def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, tmp_path):
@@ -288,10 +354,11 @@ def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, 
         MagicMock(side_effect=[claim_response, update_response, cleanup_response]),
     )
 
-    doc = {"id": 999, "title": "Cached Doc", "tags": [], "checksum": "abc123"}
+    doc = {"id": 999, "title": "Cached Doc", "tags": []}
     ocr_worker.process_document(doc)
 
-    cache_path = tmp_path / "999-abc123.txt"
+    cache_key = ocr_worker._result_cache_key(_FAKE_PDF_SHA256, ocr_worker.resolve_ocr_model_kwargs())
+    cache_path = ocr_worker._result_cache_path(999, cache_key)
     assert cache_path.read_text(encoding="utf-8") == "hello world"
 
     # A second run should reuse the cached text instead of re-running OCR.

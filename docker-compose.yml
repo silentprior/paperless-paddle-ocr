@@ -1,7 +1,7 @@
 services:
   paddle-ocr-worker:
     build: .
-    image: paperless-paddle-ocr:latest
+    image: ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
     container_name: paperless-paddle-ocr
     restart: unless-stopped
 
@@ -10,6 +10,7 @@ services:
       PAPERLESS_BASE_URL: "${PAPERLESS_BASE_URL:-http://paperless-ngx:8000}"
       PAPERLESS_API_TOKEN: "${PAPERLESS_API_TOKEN:-changeme}"
       PAPERLESS_VERIFY_SSL: "false"                      # "true" if using valid certs
+      PAPERLESS_HTTP_TIMEOUT: "300"                      # read timeout (s) for API calls
 
       # --- Tagging / workflow -------------------------------------------
       PAPERLESS_INPUT_TAG: "to_ocr"
@@ -19,21 +20,35 @@ services:
       PAPERLESS_PROCESSED_TAG: "paddle_processed"
       PAPERLESS_REPROCESS: "false"
       PAPERLESS_DRY_RUN: "false"
+      PAPERLESS_RECOVER_STALE_CLAIMS: "true"   # re-queue docs an interrupted worker left claimed
+      PAPERLESS_MAX_RECOVERIES: "3"            # then apply the error tag instead
 
       # --- Run behaviour --------------------------------------------------
       PAPERLESS_RUN_MODE: "daemon"
       PAPERLESS_INTERVAL_SECONDS: "3600"
+      # Optional: let a paperless Workflow webhook start runs instantly
+      # (POST http://<this-container>:8080/trigger). See README.
+      # PAPERLESS_TRIGGER_MODE: "webhook"
+      # PAPERLESS_WEBHOOK_TOKEN: "change-me"
+      # PAPERLESS_WEBHOOK_COOLDOWN_SECONDS: "60"
       PAPERLESS_DELAY_SECONDS: "1"
       PAPERLESS_STARTUP_TIMEOUT: "60"
       PAPERLESS_HEALTH_PORT: "8080"
+      PAPERLESS_HEALTH_STALE_SECONDS: "1800"    # 503 if a run stalls this long; 0 disables
 
       # --- OCR engine (PP-OCRv6) ------------------------------------------
-      OCR_LANG: "en"
+      OCR_LANG: "en"             # non-Latin scripts (ar, ru, hi...) use PP-OCRv5 models
       OCR_DPI: "200"
-      OCR_TIER: "small"          # tiny | small | medium
+      OCR_TIER: "small"          # tiny | small | medium (PP-OCRv6 only)
+      # OCR_REC_MODEL: "arabic_PP-OCRv5_mobile_rec"  # explicit model override
+      # Per-document model: a doc tagged to_ocr + ppocr_ar uses the Arabic model.
+      # OCR_TAG_MODELS: "ppocr_ar=ar, ppocr_ru=ru"
       OCR_ENGINE: "paddle"       # paddle | onnxruntime | openvino
       OCR_ENABLE_MKLDNN: "false"
       OCR_THREADS: "4"
+      OCR_DOC_ORIENTATION: "true"  # fix whole-page rotation before OCR
+      OCR_DOC_UNWARPING: "true"    # straighten warped pages (slow); "false" for flat scans
+      OCR_PROGRESS_PERCENT: "25"   # progress log every N% of a PDF; 0 disables
       OCR_CACHE_DIR: "/app/.paddle_cache"
 
       TZ: "UTC"

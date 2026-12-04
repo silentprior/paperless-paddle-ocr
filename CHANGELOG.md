@@ -7,6 +7,106 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Documented using one "done" tag: setting `PAPERLESS_PROCESSED_TAG` to the
+  same value as `PAPERLESS_OUTPUT_TAG` (e.g. both `ocr_done`) replaces the
+  separate `paddle_processed` tag. Added a table of what happens to each tag
+  for every outcome.
+- Per-document OCR model selection by tag. `OCR_TAG_MODELS` maps paperless
+  tags to models (`ppocr_ar=ar, ppocr_hi=devanagari_PP-OCRv5_mobile_rec`,
+  values are a language code, a `*_rec` model, or `rec:det`). A document
+  queued by the input tag that also carries a model tag is OCR'd with that
+  model; everything else uses the default. The input tag still drives the
+  queue, the webhook trigger and stale-claim recovery. Model tags are kept
+  after OCR, created in paperless at startup, and every mapped model is
+  loaded at startup so a bad name fails fast. Model tags that pick
+  different models put the document in the error state instead of
+  guessing. Cached OCR text is now keyed by model as well as file checksum.
+- Optional webhook trigger. `PAPERLESS_TRIGGER_MODE=webhook` (default
+  stays `poll`) serves `POST /trigger` on `PAPERLESS_HEALTH_PORT` so a
+  paperless-ngx Workflow Webhook action can start a run immediately when a
+  document is tagged. `PAPERLESS_INTERVAL_SECONDS` remains as a fallback
+  poll (`0` = webhook only). Optional `PAPERLESS_WEBHOOK_TOKEN` shared
+  secret. Triggers that arrive mid-run coalesce into one re-poll, and
+  `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` (default 60) spaces webhook-triggered
+  runs so the worker's own tag edits can't drive a tight retry loop. Invalid
+  trigger settings (unknown mode, `0` interval in poll mode) now fail at
+  startup instead of busy-looping.
+- Stale processing-claim recovery. At the start of every poll, documents
+  still carrying both the input tag and `PAPERLESS_PROCESSING_TAG` (left by
+  a worker killed mid-document) have the processing tag removed and are
+  retried in the same run. After `PAPERLESS_MAX_RECOVERIES` interruptions
+  (default 3) the error tag is applied and the document leaves the queue,
+  so a document that kills the worker can't crash-loop it. Counts are kept
+  in `OCR_CACHE_DIR/recoveries.json`. Toggle with
+  `PAPERLESS_RECOVER_STALE_CLAIMS` (default `true`); assumes one worker per
+  paperless instance.
+- `OCR_DOC_ORIENTATION` and `OCR_DOC_UNWARPING` (both default `true`,
+  matching PaddleOCR's previous implicit behaviour) toggle PaddleOCR's
+  page-rotation classifier and UVDoc page unwarping. Disabling either skips
+  loading its model; disabling unwarping noticeably speeds up flat scans.
+- `OCR_REC_MODEL` / `OCR_DET_MODEL` pick PaddleOCR models explicitly
+  (e.g. `arabic_PP-OCRv5_mobile_rec`), overriding `OCR_LANG`/`OCR_TIER`.
+  The startup log now shows the resolved models on an `OCR MODELS` line.
+
+### Changed
+- A document whose OCR fails now has its input tag removed along with the
+  processing tag, and gets the error tag. Before, it kept the input tag and
+  was OCR'd again on every poll, so a document that fails every time (a
+  corrupt file, an out-of-memory kill on a huge PDF) looped forever unless a
+  paperless workflow removed the tag. This matches the stale-claim and
+  model-conflict paths. Re-apply the input tag to retry.
+
+### Fixed
+- `OCR_LANG` was silently ignored: the worker always passed explicit
+  PP-OCRv6 model names, which makes PaddleOCR drop `lang`, so every
+  language was read with the Latin/CJK v6 model. Languages PP-OCRv6 covers
+  still use `PP-OCRv6_<tier>`; any other language (Arabic, Cyrillic,
+  Devanagari, Korean, Thai, Greek, Tamil, Telugu) now gets PaddleOCR's
+  PP-OCRv5 model for its script. `ja`/`zh`/`ko` are accepted as aliases for
+  PaddleOCR's `japan`/`ch`/`korean`.
+- Invalid `OCR_TIER` values now fail at startup. With a non-default model
+  choice the engine is built at startup too, so a bad model name or unknown
+  language exits instead of error-tagging every document in the run.
+
+## [1.2.0] - 2026-11-29
+
+Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
+`ghcr.io/upmcplanetracker/paperless-paddle-ocr`.
+
+### Added
+- Periodic OCR progress logging for multi-page PDFs: an INFO line at each
+  `OCR_PROGRESS_PERCENT` milestone (default 25, `0` disables) with pages
+  done/total, elapsed time and a running-average ETA, prefixed `[DOC:id]`.
+  ([#29](https://github.com/silentprior/paperless-paddle-ocr/issues/29))
+- `/health` now reflects liveness: it returns 503 when a run has made no
+  progress for `PAPERLESS_HEALTH_STALE_SECONDS` (default 1800, `0`
+  disables). Previously it returned `OK` even if the worker loop had hung.
+- `PAPERLESS_HTTP_TIMEOUT` (default 300s read, 10s connect) applied to
+  every paperless API call. Previously only the startup probe had a
+  timeout, so a stalled download or update could hang the worker forever.
+
+### Changed
+- Base image `python:3.11-slim-bookworm` → `python:3.13-slim-trixie`.
+- Dependencies are now locked: `requirements.in` holds the direct
+  dependency ranges and `requirements.txt` is a hashed pip-compile
+  lockfile installed with `--require-hashes` (`make lock` to regenerate).
+  Resolved at paddlepaddle 3.3.1, paddleocr 3.7.0, numpy 2.3.5,
+  Pillow 13.0.0, pymupdf 1.28.2, requests 2.34.2.
+- Removed the stale `numpy<2` cap and the `paddlepaddle>=2.6` floor
+  (PaddleOCR 3.x requires Paddle 3.x).
+- `pymupdf` capped below 2.0: PyMuPDF 2.x bundles layout-analysis add-ons
+  that pull in onnxruntime, none of which is used for page rendering.
+- Images are `linux/amd64` only and published to GHCR by a manually run
+  **Build image** workflow. The CI workflow, Docker Hub publishing,
+  description sync and Trivy step were removed.
+- `extract_text()` accepts an optional `doc_id` keyword argument.
+
+### Fixed
+- The OCR result cache key no longer depends on a `checksum` field the
+  document list never returns; it now always uses the sha256 of the
+  downloaded file (the effective behaviour before, made explicit).
+
 ## [1.1.0] - 2026-09-30
 
 ### Added

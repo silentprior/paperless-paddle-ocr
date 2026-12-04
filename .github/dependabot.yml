@@ -1,17 +1,63 @@
+# Dependabot: weekly checks of every ecosystem in this repo.
+# Minor/patch bumps are grouped into one PR per ecosystem; major bumps get
+# their own PR so each can be merged or closed independently.
 version: 2
 updates:
+  # requirements.in / requirements.txt are a pip-compile pair; Dependabot
+  # bumps the hashed lockfile within the ranges in requirements.in.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
-
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(pip)"
+    groups:
+      pip-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # PyMuPDF 2.x bundles pymupdf-layout/pymupdf4llm and pulls in
+      # onnxruntime; the worker only renders pages, so stay on 1.x
+      # (matches the <2 cap in requirements.in).
+      - dependency-name: "pymupdf"
+        versions: [">=2"]
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
-
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(docker)"
+    groups:
+      docker-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # paddlepaddle only publishes wheels up to CPython 3.13. Remove this
+      # once cp314/cp315 wheels exist on PyPI.
+      - dependency-name: "python"
+        versions: [">=3.14"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(actions)"
+    groups:
+      actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
