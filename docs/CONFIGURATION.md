@@ -12,6 +12,7 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `PAPERLESS_API_TOKEN` | *(required)* | API token (Settings → My Profile → API Token in paperless-ngx) |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
+| `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
 
 ## Tagging / workflow
 
@@ -45,6 +46,12 @@ workflows that remove the input tag afterwards.
 | Unsupported file type | removed | never applied | none |
 | Final update rejected (e.g. 400 on a huge PDF) | kept, retried | removed | none; the OCR text is cached so the retry doesn't OCR again |
 | Download failed | kept, retried | never applied | none |
+| No text found (blank page, unreadable photo) | removed | removed | like success, but the document's existing content is left unchanged |
+| Input tag removed, or document deleted, before the worker reached it | n/a | never applied | none; the document is skipped |
+
+The worker reads a document's tags again right before every tag change and
+only adds or removes its own tags. Tags you change in paperless while a long
+run is in progress (including on the document being OCR'd) are kept.
 
 To retry a document that got the error tag, add the input tag again.
 
@@ -75,11 +82,12 @@ that still have the input tag would be OCR'd again.
 | `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit) |
 | `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only). `0` is rejected in `poll` mode |
 | `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [the README](../README.md#3-optional-start-ocr-instantly-with-a-paperless-webhook) for the paperless Workflow setup |
-| `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Optional shared secret for `POST /trigger`. When set, requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401 |
+| `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /trigger`: requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401. Required in webhook mode unless `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` |
+| `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED` | `false` | Start in webhook mode without a token. Anyone who can reach the port can then start runs; only use it on a network you trust |
 | `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum seconds between the end of a run and a webhook-triggered run. Prevents the worker's own tag edits (which also fire the paperless workflow) from causing a tight retry loop, e.g. on a document whose final update keeps failing. `0` disables |
 | `PAPERLESS_DELAY_SECONDS` | `1` | Seconds to sleep between documents within a run |
 | `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API to become reachable at boot |
-| `PAPERLESS_HEALTH_PORT` | `8080` | Port for the internal `/health` endpoint used by the Docker `HEALTHCHECK` |
+| `PAPERLESS_HEALTH_PORT` | `8080` | Port for the internal `/health` endpoint used by the Docker `HEALTHCHECK` (and `/trigger` in webhook mode). It doesn't need to be published on the host |
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | While a run is in progress, `/health` returns 503 if no progress (a page OCR'd, an API step finished) has been made for this many seconds. Idle time between polls is always healthy. `0` disables the check — see [Health check](#health-check) |
 
 ## OCR engine (PaddleOCR PP-OCRv6)
@@ -88,6 +96,7 @@ that still have the input tag would be OCR'd again.
 |---|---|---|
 | `OCR_LANG` | `en` | PaddleOCR language code, e.g. `en`, `ch`, `fr`, `de`, `japan`, `ru`, `ar`, `ur`, `hi` (`ja`/`zh`/`ko` are accepted as aliases). Selects the model, see [Languages and models](#languages-and-models) |
 | `OCR_DPI` | `200` | PDF render DPI. Higher = better quality, slower |
+| `OCR_MAX_PAGE_PIXELS` | `50000000` | Largest page, in pixels, handed to PaddleOCR. A PDF page that would be bigger at `OCR_DPI` is rendered at a lower DPI, and a bigger image is scaled down (both logged), so one huge page (PDF pages can be 200 inches on a side) can't exhaust memory. A US Letter page at 600 DPI is about 34 MP. `0` disables the cap |
 | `OCR_TIER` | `small` | PP-OCRv6 model tier: `tiny` (fastest) \| `small` (balanced, default) \| `medium` (most accurate, slowest). Ignored for languages that use a PP-OCRv5 model |
 | `OCR_REC_MODEL` | *(unset)* | Explicit PaddleOCR recognition model name, e.g. `arabic_PP-OCRv5_mobile_rec`. Overrides the `OCR_LANG`/`OCR_TIER` choice |
 | `OCR_DET_MODEL` | *(unset)* | Explicit detection model name. Only valid with `OCR_REC_MODEL`; defaults to `PP-OCRv6_<tier>_det` for a PP-OCRv6 rec model, else `PP-OCRv5_server_det` |
@@ -99,6 +108,18 @@ that still have the input tag would be OCR'd again.
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, and where extracted OCR text is cached (under `results/`) before a paperless update. Mount this as a volume so models survive restarts/rebuilds and OCR results survive a failed update — see [Troubleshooting](#troubleshooting) |
+| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text under `results/` older than this many days is deleted at startup, along with any half-written file from an interrupted write. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
+
+### Image files
+
+Images are converted to the 3-channel colour format PaddleOCR expects, so
+grayscale and black-and-white scans, CMYK JPEGs, 16-bit TIFFs and
+transparent PNGs all work (transparency is flattened onto white). The EXIF
+orientation of phone photos is applied before OCR. Every page of a
+multi-page TIFF is OCR'd; for animated WebP/PNG/GIF only the first frame is.
+By default paperless hands the worker its archived PDF of an image, so
+these rules apply with `PAPERLESS_DOWNLOAD_ORIGINAL=true` or when paperless
+kept no archive version.
 
 ### Languages and models
 
@@ -208,6 +229,28 @@ Quadlet `HealthOnFailure=kill` plus `Restart=on-failure`) if you want a
 hung worker restarted automatically. Keep the threshold well above your
 slowest single page and above `PAPERLESS_HTTP_TIMEOUT`, or a restart can
 interrupt a long OCR run that was still progressing.
+
+## Hardening the container
+
+The worker needs no Linux capabilities and only writes to `OCR_CACHE_DIR`
+and `/tmp`. For Podman Quadlet, add to the `[Container]` section:
+
+```ini
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp
+```
+
+For Docker Compose the equivalents are `cap_drop: [ALL]`,
+`security_opt: ["no-new-privileges:true"]`, `read_only: true` and
+`tmpfs: [/tmp]` (the first two are already in `docker-compose.yml`). Check
+the logs after the first start with `ReadOnly`: if a library tries to write
+under the home directory, add `Tmpfs=/home/appuser` as well.
+
+Don't publish `PAPERLESS_HEALTH_PORT` on the host. The healthcheck runs
+inside the container, and paperless reaches `/trigger` over the shared
+container network.
 
 ## Troubleshooting
 

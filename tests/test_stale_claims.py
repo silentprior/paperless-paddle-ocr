@@ -159,7 +159,7 @@ def test_corrupt_ledger_starts_fresh(monkeypatch, env):
     assert json.loads(ledger.read_text()) == {"1": 1}
 
 
-def test_successful_update_clears_recovery_count(monkeypatch, env):
+def test_successful_update_clears_recovery_count(monkeypatch, env, listed_tags_are_current):
     ledger, _patch_mock = env
     ledger.write_text(json.dumps({"868": 2, "5": 1}))
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSED_TAG", "paddle_processed")

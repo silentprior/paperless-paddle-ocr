@@ -13,6 +13,9 @@ import requests
 
 import ocr_worker
 
+# Documents keep the tags they were listed with unless a test changes them.
+pytestmark = pytest.mark.usefixtures("listed_tags_are_current")
+
 V6_LANGS = frozenset({"ch", "chinese_cht", "en", "japan", "fr", "de"})
 
 TAG_IDS = {

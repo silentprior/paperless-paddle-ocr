@@ -1,7 +1,13 @@
 import hashlib
+import logging
 from unittest.mock import MagicMock
 
+import pytest
+
 import ocr_worker
+
+# Documents keep the tags they were listed with unless a test changes them.
+pytestmark = pytest.mark.usefixtures("listed_tags_are_current")
 
 # Cache files are keyed by the sha256 of the downloaded bytes.
 _FAKE_PDF_SHA256 = hashlib.sha256(b"%PDF-fake").hexdigest()
@@ -213,7 +219,7 @@ def test_process_document_removes_input_tag_on_ocr_failure(monkeypatch):
     ocr_worker.process_document({"id": 457, "title": "Bad Doc", "tags": [7, 99]})
 
     assert patch_mock.call_count == 2
-    assert patch_mock.call_args_list[0].kwargs["json"]["tags"] == [7, 99, 11]
+    assert patch_mock.call_args_list[0].kwargs["json"]["tags"] == [7, 11, 99]
     # Input (7) and processing (11) gone, unrelated tag (99) kept, error (30) added.
     assert patch_mock.call_args_list[1].kwargs["json"]["tags"] == [30, 99]
 
@@ -371,3 +377,154 @@ def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, 
     ocr_worker.process_document(doc)
 
     extract_mock.assert_called_once()
+
+
+# --- review fixes: fresh tags, empty text, deleted docs, original download ----
+
+
+def _full_config(monkeypatch):
+    ocr_worker._TAG_ID_CACHE.clear()
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", False)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_REPROCESS", False)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSED_TAG", "paddle_processed")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_OUTPUT_TAG", "ocr_done")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", "ocr_failed")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    monkeypatch.setattr(
+        ocr_worker, "get_or_create_tag_id", lambda name: 7 if name == "to_ocr" else _tag_id_lookup(name)
+    )
+    get_mock = MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+    monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
+    patch_mock = MagicMock(return_value=_mock_response())
+    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    return get_mock, patch_mock
+
+
+def test_tags_added_in_paperless_during_ocr_survive(monkeypatch, listed_tags_are_current):
+    """A tag added in paperless while a long OCR runs must not be wiped by
+    the final update, which used to write back the tags listed at run start."""
+    _get, patch_mock = _full_config(monkeypatch)
+
+    def slow_ocr(*_a, **_k):
+        listed_tags_are_current[500].append(99)  # someone tags the doc meanwhile
+        return "hello"
+
+    monkeypatch.setattr(ocr_worker, "extract_text", slow_ocr)
+    ocr_worker.process_document({"id": 500, "title": "Long", "tags": [7]})
+
+    final = patch_mock.call_args_list[-1].kwargs["json"]
+    assert final == {"tags": [10, 20, 99], "content": "hello"}
+
+
+def test_document_untagged_since_listing_is_skipped(monkeypatch, listed_tags_are_current):
+    _get, patch_mock = _full_config(monkeypatch)
+    extract_mock = MagicMock()
+    monkeypatch.setattr(ocr_worker, "extract_text", extract_mock)
+
+    real = ocr_worker.fetch_document_tags
+    monkeypatch.setattr(ocr_worker, "fetch_document_tags", lambda doc_id: [i for i in real(doc_id) if i != 7])
+    ocr_worker.process_document({"id": 501, "title": "Untagged", "tags": [7]})
+
+    extract_mock.assert_not_called()
+    patch_mock.assert_not_called()
+
+
+def test_document_processed_since_listing_is_skipped(monkeypatch, listed_tags_are_current):
+    _get, patch_mock = _full_config(monkeypatch)
+    extract_mock = MagicMock()
+    monkeypatch.setattr(ocr_worker, "extract_text", extract_mock)
+
+    real = ocr_worker.fetch_document_tags
+    monkeypatch.setattr(ocr_worker, "fetch_document_tags", lambda doc_id: real(doc_id) + [10])
+    ocr_worker.process_document({"id": 502, "title": "Done", "tags": [7]})
+
+    extract_mock.assert_not_called()
+
+
+def test_deleted_document_is_skipped(monkeypatch, listed_tags_are_current):
+    get_mock, patch_mock = _full_config(monkeypatch)
+
+    def gone(doc_id):
+        raise ocr_worker.DocumentGoneError(doc_id)
+
+    monkeypatch.setattr(ocr_worker, "fetch_document_tags", gone)
+    ocr_worker.process_document({"id": 503, "title": "Gone", "tags": [7]})
+
+    get_mock.assert_not_called()
+    patch_mock.assert_not_called()
+
+
+def test_document_deleted_during_ocr_discards_result(monkeypatch, listed_tags_are_current, caplog):
+    caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
+    _get, patch_mock = _full_config(monkeypatch)
+
+    def ocr_then_delete(*_a, **_k):
+        listed_tags_are_current.pop(504)
+        return "hello"
+
+    monkeypatch.setattr(ocr_worker, "extract_text", ocr_then_delete)
+    ocr_worker.process_document({"id": 504, "title": "Gone later", "tags": [7]})
+
+    assert patch_mock.call_count == 1  # only the claim
+    assert "Deleted from paperless while it was being OCR'd" in caplog.text
+
+
+def test_empty_ocr_result_keeps_existing_content(monkeypatch, listed_tags_are_current):
+    _get, patch_mock = _full_config(monkeypatch)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "  \n ")
+
+    ocr_worker.process_document({"id": 505, "title": "Blank", "tags": [7]})
+
+    final = patch_mock.call_args_list[-1].kwargs["json"]
+    assert "content" not in final
+    assert final["tags"] == [10, 20]
+
+
+def test_original_file_is_downloaded_when_configured(monkeypatch, listed_tags_are_current):
+    get_mock, _patch = _full_config(monkeypatch)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DOWNLOAD_ORIGINAL", True)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello")
+
+    ocr_worker.process_document({"id": 506, "title": "Orig", "tags": [7]})
+
+    assert get_mock.call_args.kwargs["params"] == {"original": "true"}
+
+
+def test_archived_file_is_downloaded_by_default(monkeypatch, listed_tags_are_current):
+    get_mock, _patch = _full_config(monkeypatch)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DOWNLOAD_ORIGINAL", False)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello")
+
+    ocr_worker.process_document({"id": 507, "title": "Archive", "tags": [7]})
+
+    assert get_mock.call_args.kwargs["params"] is None
+
+
+# --- run_once: one document's failure doesn't end the run ---------------------
+
+
+def test_run_once_continues_after_an_unexpected_error(monkeypatch, caplog):
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
+    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: [{"id": 1}, {"id": 2}, {"id": 3}])
+    done = []
+
+    def process(doc):
+        if doc["id"] == 2:
+            raise KeyError("results")
+        done.append(doc["id"])
+
+    monkeypatch.setattr(ocr_worker, "process_document", process)
+    ocr_worker.run_once()
+
+    assert done == [1, 3]
+    assert "[DOC:2] Unexpected error" in caplog.text
+
+
+def test_run_once_refreshes_tag_ids(monkeypatch):
+    ocr_worker._TAG_ID_CACHE["to_ocr"] = 1234
+    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: [])
+    ocr_worker.run_once()
+    assert "to_ocr" not in ocr_worker._TAG_ID_CACHE

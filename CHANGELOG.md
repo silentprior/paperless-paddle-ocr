@@ -7,7 +7,28 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- **Breaking:** `PAPERLESS_TRIGGER_MODE=webhook` now refuses to start
+  without `PAPERLESS_WEBHOOK_TOKEN`. Set a token (and the matching header on
+  the paperless Webhook action), or set
+  `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` to keep the old behaviour.
+- The `/health` + `/trigger` server is now threaded with a 10s socket
+  timeout. Before, one client that connected and sent nothing blocked it,
+  failing every healthcheck until the container was restarted.
+- `docker-compose.yml` no longer publishes the health port on the host
+  (`/health` and `/trigger` are reached from inside the container network),
+  and drops all capabilities with `no-new-privileges`. See "Hardening the
+  container" in `docs/CONFIGURATION.md` for the Podman Quadlet equivalents.
+- Cached OCR text under `OCR_CACHE_DIR/results/` is now written 0600 in a
+  0700 directory, and entries older than `OCR_RESULTS_CACHE_MAX_AGE_DAYS`
+  (default 30) are deleted at startup.
+
 ### Added
+- `OCR_MAX_PAGE_PIXELS` (default 50 MP): oversized PDF pages are rendered at
+  a lower DPI and oversized images are scaled down, so a single huge page
+  can't run the container out of memory.
+- `PAPERLESS_DOWNLOAD_ORIGINAL` (default `false`): OCR the uploaded original
+  instead of paperless' archived PDF.
 - Documented using one "done" tag: setting `PAPERLESS_PROCESSED_TAG` to the
   same value as `PAPERLESS_OUTPUT_TAG` (e.g. both `ocr_done`) replaces the
   separate `paddle_processed` tag. Added a table of what happens to each tag
@@ -58,6 +79,43 @@ and this project uses [Semantic Versioning](https://semver.org/).
   model-conflict paths. Re-apply the input tag to retry.
 
 ### Fixed
+- Tag changes made in paperless during a run were overwritten. The worker
+  wrote back the tag list it read at the start of the run, which can be
+  hours old by the time a document further down the queue is claimed or a
+  long OCR finishes. It now re-reads a document's tags right before every
+  tag change and only adds or removes its own tags. A document whose input
+  tag was removed, or that was processed or deleted, since the run started
+  is skipped.
+- An empty OCR result (blank page, unreadable photo) replaced the
+  document's existing content with an empty string. The content is now left
+  unchanged; the tags are still updated.
+- An interrupted write of the cached OCR text could leave a truncated file
+  that the next run saved to paperless as the full text. Cache writes are
+  now atomic (temp file, fsync, rename).
+- Grayscale and black-and-white images, CMYK JPEGs, 16-bit TIFFs and
+  transparent PNGs failed OCR or were misread: PaddleOCR expects a
+  3-channel BGR array and got the image's own layout (and RGB channel order
+  for colour images). Every image is now converted first. Phone photos have
+  their EXIF orientation applied, and every page of a multi-page TIFF is
+  OCR'd instead of only the first.
+- An unexpected error on one document ended the whole run, skipping every
+  document after it. The run now logs it and moves on; the document is
+  retried by stale-claim recovery.
+- A tag deleted and recreated in paperless kept its old cached ID until the
+  worker restarted, failing every update with 400. Tag IDs are now
+  re-resolved at the start of each run, and an update that fails with 400
+  is retried once if a tag's ID has changed.
+- A bad number in an environment variable (`OCR_DPI=abc`) crashed with a
+  bare traceback at import time; it's now reported as a config error at
+  startup.
+- `/health` now starts before the model preload and the wait for
+  paperless, so a slow first start (model downloads) isn't marked unhealthy
+  before the endpoint exists.
+
+### Performance
+- PDF pages are wrapped straight from PyMuPDF's raw pixels instead of being
+  PNG-encoded and decoded again for every page.
+
 - `OCR_LANG` was silently ignored: the worker always passed explicit
   PP-OCRv6 model names, which makes PaddleOCR drop `lang`, so every
   language was read with the Latin/CJK v6 model. Languages PP-OCRv6 covers

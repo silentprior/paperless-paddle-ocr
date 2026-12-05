@@ -71,3 +71,45 @@ def _clear_ocr_results_cache():
     ocr_worker.OCR_RESULTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     yield
     shutil.rmtree(ocr_worker.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
+
+
+@pytest.fixture
+def listed_tags_are_current(monkeypatch):
+    """Serve each document's *listed* tags as its current tags in paperless.
+
+    process_document() and update_document() re-read a document's tags with
+    fetch_document_tags() before acting on them. Tests that hand
+    process_document() a document dict get those tags back from that call,
+    as if nothing had changed in paperless since the candidate list was
+    fetched. The returned dict ({doc_id: [tag ids]}) can be edited (e.g.
+    from a fake extract_text) to simulate changes made in paperless while
+    the worker was busy; documents
+    not in it are reported as deleted (DocumentGoneError). Tags written by a
+    successful update_document() call are recorded in it too.
+    """
+    import ocr_worker
+
+    current: dict[int, list[int]] = {}
+    real_process_document = ocr_worker.process_document
+
+    def process_document(doc):
+        if doc.get("id"):
+            current[doc["id"]] = ocr_worker.get_tag_ids_from_doc(doc)
+        return real_process_document(doc)
+
+    def fetch_document_tags(doc_id):
+        if doc_id not in current:
+            raise ocr_worker.DocumentGoneError(doc_id)
+        return list(current[doc_id])
+
+    real_update_document = ocr_worker.update_document
+
+    def update_document(doc_id, *args, **kwargs):
+        written = real_update_document(doc_id, *args, **kwargs)
+        current[doc_id] = list(written)
+        return written
+
+    monkeypatch.setattr(ocr_worker, "process_document", process_document)
+    monkeypatch.setattr(ocr_worker, "fetch_document_tags", fetch_document_tags)
+    monkeypatch.setattr(ocr_worker, "update_document", update_document)
+    return current

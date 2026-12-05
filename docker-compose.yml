@@ -29,7 +29,7 @@ services:
       # Optional: let a paperless Workflow webhook start runs instantly
       # (POST http://<this-container>:8080/trigger). See README.
       # PAPERLESS_TRIGGER_MODE: "webhook"
-      # PAPERLESS_WEBHOOK_TOKEN: "change-me"
+      # PAPERLESS_WEBHOOK_TOKEN: "change-me"    # required in webhook mode (openssl rand -hex 32)
       # PAPERLESS_WEBHOOK_COOLDOWN_SECONDS: "60"
       PAPERLESS_DELAY_SECONDS: "1"
       PAPERLESS_STARTUP_TIMEOUT: "60"
@@ -49,6 +49,8 @@ services:
       OCR_DOC_ORIENTATION: "true"  # fix whole-page rotation before OCR
       OCR_DOC_UNWARPING: "true"    # straighten warped pages (slow); "false" for flat scans
       OCR_PROGRESS_PERCENT: "25"   # progress log every N% of a PDF; 0 disables
+      OCR_MAX_PAGE_PIXELS: "50000000"       # downscale bigger pages; 0 disables
+      OCR_RESULTS_CACHE_MAX_AGE_DAYS: "30"  # delete cached OCR text older than this
       OCR_CACHE_DIR: "/app/.paddle_cache"
 
       TZ: "UTC"
@@ -59,8 +61,18 @@ services:
       # the container doesn't re-download ~100MB+ of models every start.
       - paddle-ocr-cache:/app/.paddle_cache
 
-    ports:
-      - "8081:8080"   # healthcheck endpoint
+    # /health and /trigger don't need a host port: the healthcheck runs inside
+    # the container and paperless reaches /trigger over the shared network.
+    # Uncomment only if you want to curl /health from the host.
+    # ports:
+    #   - "127.0.0.1:8081:8080"
+
+    # The worker needs no Linux capabilities. See docs/CONFIGURATION.md
+    # "Hardening the container" for read_only + tmpfs as well.
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
 
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
