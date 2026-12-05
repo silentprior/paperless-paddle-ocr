@@ -67,7 +67,6 @@ docker run -d \
   -e PAPERLESS_INPUT_TAG="to_ocr" \
   -e PAPERLESS_OUTPUT_TAG="ocr_done" \
   -v paddle-ocr-cache:/app/.paddle_cache \
-  -p 8081:8080 \
   ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
 ```
 
@@ -88,7 +87,7 @@ fired.
 
 ```bash
 PAPERLESS_TRIGGER_MODE=webhook
-PAPERLESS_WEBHOOK_TOKEN=<long random string>   # optional, recommended; e.g. openssl rand -hex 32
+PAPERLESS_WEBHOOK_TOKEN=<long random string>   # required; e.g. openssl rand -hex 32
 # PAPERLESS_INTERVAL_SECONDS=3600              # fallback poll; 0 = webhook only
 # PAPERLESS_WEBHOOK_COOLDOWN_SECONDS=60        # min gap after a run before a webhook-triggered run
 ```
@@ -97,7 +96,11 @@ The worker then accepts `POST /trigger` on `PAPERLESS_HEALTH_PORT` (8080
 inside the container). paperless-ngx must be able to reach that port. The
 simplest way is to put both containers on the same Docker/Podman network
 and use the worker's container name as the hostname. No host port mapping
-is needed for this.
+is needed for this, and none is recommended.
+
+The worker refuses to start in webhook mode without a token. If the port
+is only reachable from a network you fully trust, you can opt out with
+`PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true`.
 
 **Paperless side.** In paperless-ngx go to *Workflows → Create*:
 
@@ -117,7 +120,7 @@ is needed for this.
    | Send webhook payload as JSON | Off (either works; the body is ignored) |
    | Webhook body | Leave empty |
    | Webhook params | Leave empty |
-   | Webhook headers | `Authorization` = `Bearer <your PAPERLESS_WEBHOOK_TOKEN>` (only if you set a token; `X-Webhook-Token` = `<token>` also works) |
+   | Webhook headers | `Authorization` = `Bearer <your PAPERLESS_WEBHOOK_TOKEN>` (`X-Webhook-Token` = `<token>` also works) |
    | Include document | **Off**. The worker downloads the file itself, and bodies over 1 MiB are rejected with 413 |
 
 That's all the webhook needs. The worker doesn't read anything from the
@@ -358,6 +361,7 @@ Having trouble with a large document failing to update after OCR? See
 | `PAPERLESS_API_TOKEN` | *(required)* | Paperless API token |
 | `PAPERLESS_VERIFY_SSL` | `true` | `false` skips TLS certificate checks (self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s), so a stalled paperless can't hang the worker |
+| `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file instead of paperless' archived PDF. With `true`, types paperless only converts to PDF (Office files, e-mails) are skipped as unsupported |
 
 **Tags**
 
@@ -380,7 +384,8 @@ Having trouble with a large document failing to update after OCR? See
 | `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once and exit) |
 | `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polls. In webhook mode this is the fallback poll (`0` = webhook only) |
 | `PAPERLESS_TRIGGER_MODE` | `poll` | `poll` (timer only) or `webhook` (`POST /trigger` starts a run immediately). See [webhook setup](#3-optional-start-ocr-instantly-with-a-paperless-webhook) |
-| `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret required on `POST /trigger` (`Authorization: Bearer …` or `X-Webhook-Token`) |
+| `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret required on `POST /trigger` (`Authorization: Bearer …` or `X-Webhook-Token`). Required in webhook mode |
+| `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED` | `false` | `true` lets webhook mode run without a token (anyone who can reach the port can start runs) |
 | `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum gap between a run ending and a webhook-triggered run, so the worker's own tag edits can't loop. `0` disables |
 | `PAPERLESS_DELAY_SECONDS` | `1` | Seconds to sleep between documents within a run |
 | `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API at startup |
@@ -406,6 +411,8 @@ Having trouble with a large document failing to update after OCR? See
 | `OCR_DOC_ORIENTATION` | `true` | Fix whole-page rotation before OCR. `false` if pages are always upright |
 | `OCR_DOC_UNWARPING` | `true` | Straighten warped pages (UVDoc). `false` is faster and can be better for flat scans |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Model downloads, plus OCR text saved before each paperless update so a failed update can retry without redoing the OCR. Mount it as a volume |
+| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Saved OCR text older than this is deleted at startup. `0` keeps it |
+| `OCR_MAX_PAGE_PIXELS` | `50000000` | Largest page handed to PaddleOCR. Bigger PDF pages render at a lower DPI and bigger images are scaled down, so one huge page can't exhaust memory. `0` disables |
 
 **Monitoring**
 

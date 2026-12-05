@@ -25,7 +25,26 @@
 
 There's a small built-in HTTP server (`HealthHandler`) exposing `/health` on
 `PAPERLESS_HEALTH_PORT`, used by the Docker `HEALTHCHECK`. It runs on a
-background thread so it stays responsive even mid-OCR-run.
+background thread so it stays responsive even mid-OCR-run, and handles each
+connection on its own thread with a socket timeout so one stuck client
+can't block it.
+
+## Tag writes
+
+The candidate list is read once per run, but a run can last hours. Every
+tag change therefore goes through `update_document()`, which re-reads the
+document's current tags (`fetch_document_tags()`), applies only the
+worker's own additions/removals, and PATCHes the result. Tags are passed by
+name so a 400 caused by a tag recreated in paperless mid-run can be retried
+with freshly resolved IDs. `recover_stale_claims()` is the exception: it
+PATCHes immediately after its own listing, so there is no long window.
+
+## Images
+
+`to_bgr_array()` turns every PIL image into the 3-channel uint8 BGR array
+PaddleX assumes it is given (it passes numpy input through untouched).
+PDF pages and image files share `_ocr_pages()`, which handles progress
+logging and heartbeats; `OCR_MAX_PAGE_PIXELS` caps the size of each page.
 
 ## Why PyMuPDF instead of `pdf2image`/poppler
 
