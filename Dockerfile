@@ -42,6 +42,7 @@ RUN useradd -m -u 1000 appuser \
 USER appuser
 
 ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     OCR_CACHE_DIR=/app/.paddle_cache
 
 # Healthcheck hits the worker's internal HTTP server (see PAPERLESS_HEALTH_PORT)
