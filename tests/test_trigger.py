@@ -140,10 +140,12 @@ def test_health_still_works_in_webhook_mode(webhook_mode, monkeypatch, server_ur
 # --- config validation / wait timeout ---------------------------------------
 
 
-def _cfg(monkeypatch, mode, interval, run_mode="daemon"):
+def _cfg(monkeypatch, mode, interval, run_mode="daemon", token="s3cret"):
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_TRIGGER_MODE", mode)
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INTERVAL_SECONDS", interval)
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RUN_MODE", run_mode)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_WEBHOOK_TOKEN", token)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED", False)
 
 
 def test_default_trigger_mode_is_poll():
@@ -153,6 +155,24 @@ def test_default_trigger_mode_is_poll():
 @pytest.mark.parametrize(("mode", "interval"), [("poll", 3600), ("webhook", 3600), ("webhook", 0)])
 def test_valid_trigger_configs(monkeypatch, mode, interval):
     _cfg(monkeypatch, mode, interval)
+    assert ocr_worker.validate_trigger_config() is None
+
+
+def test_webhook_mode_without_token_is_rejected(monkeypatch):
+    _cfg(monkeypatch, "webhook", 3600, token=None)
+    error = ocr_worker.validate_trigger_config()
+    assert error is not None
+    assert "PAPERLESS_WEBHOOK_TOKEN" in error
+
+
+def test_webhook_mode_without_token_allowed_when_opted_in(monkeypatch):
+    _cfg(monkeypatch, "webhook", 3600, token=None)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED", True)
+    assert ocr_worker.validate_trigger_config() is None
+
+
+def test_poll_mode_does_not_need_a_token(monkeypatch):
+    _cfg(monkeypatch, "poll", 3600, token=None)
     assert ocr_worker.validate_trigger_config() is None
 
 

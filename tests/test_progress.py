@@ -88,7 +88,7 @@ def _stub_pdf_pipeline(monkeypatch, pages: int) -> None:
     monkeypatch.setattr(
         ocr_worker,
         "iter_pdf_page_images",
-        lambda _b, _dpi: ((n, MagicMock()) for n in range(1, pages + 1)),
+        lambda _b, _dpi, *_args: ((n, MagicMock()) for n in range(1, pages + 1)),
     )
     monkeypatch.setattr(ocr_worker, "ocr_image", lambda _ocr, _img: ("text", 0.9))
 

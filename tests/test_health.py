@@ -83,3 +83,27 @@ def test_health_endpoint_returns_503_when_stale(monkeypatch, health_url):
         urllib.request.urlopen(health_url, timeout=5)
     assert excinfo.value.code == 503
     assert excinfo.value.read().startswith(b"STALE: no progress for 3600s")
+
+
+def test_idle_connection_does_not_block_health(monkeypatch):
+    """A client that connects and never sends a request used to hang the
+    single-threaded server, failing every later healthcheck."""
+    import socket
+
+    monkeypatch.setattr(ocr_worker, "HEARTBEAT", ocr_worker.Heartbeat())
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_HEALTH_PORT", 0)
+    server = ocr_worker.start_health_server()
+    try:
+        port = server.server_address[1]
+        with (
+            socket.create_connection(("127.0.0.1", port)),
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp,
+        ):
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_handler_has_a_socket_timeout():
+    assert ocr_worker.HealthHandler.timeout and ocr_worker.HealthHandler.timeout <= 30
